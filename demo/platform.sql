@@ -157,6 +157,14 @@ end $$;
 -- boot: the loop finds nothing once every constraint names team, so a boot over an
 -- up-to-date store alters nothing. A constraint is dropped and re-added, which scans the
 -- table once -- at this store's scale, milliseconds.
+--
+-- It takes ONLY the template's own old check: a constraint on the visibility column alone
+-- whose every value is one the template once had. Until 2026-11-16 it took any check that
+-- mentioned visibility and not team, and a store had added its own -- notes_group_scoped,
+-- "group_name is set only on a group note". The loop rewrote that into the visibility list
+-- under the same name: with a group note present the add failed and the seed stopped here on
+-- every boot, every later file skipped; with none present it would have replaced the store's
+-- rule without a word. A constraint this file did not write is not this file's to change.
 do $$
 declare r record; allowed text;
 begin
@@ -166,6 +174,10 @@ begin
     where n.nspname = 'public' and c.contype = 'c'
       and pg_get_constraintdef(c.oid) ilike '%visibility%'
       and pg_get_constraintdef(c.oid) not ilike '%''team''%'
+      and (select array_agg(a.attname::text) from pg_attribute a
+           where a.attrelid = c.conrelid and a.attnum = any (c.conkey)) = array['visibility']
+      and not exists (select 1 from regexp_matches(pg_get_constraintdef(c.oid), '''([^'']*)''', 'g') m
+                      where m[1] not in ('public', 'unlisted', 'private'))
   loop
     allowed := case when r.name = 'skill_library' then '''public'',''team'',''unlisted'',''private'''
                     else '''public'',''team'',''private''' end;

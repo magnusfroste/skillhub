@@ -77,6 +77,11 @@ const obj = (props: Record<string, unknown>, required: string[] = []) => ({
 });
 const str = (description: string) => ({ type: "string", description });
 const int = (description: string, def: number) => ({ type: "integer", description, default: def });
+// One wording for every write tool, because an agent learns the argument once. The name has to
+// be spelled as the store holds it, and whoami is where an agent reads it -- so the description
+// says so: a group row stored under a mistyped name would be a row only its writer could read,
+// which is why the store refuses one instead.
+const GROUP = str("Only when this is for one workgroup: the group's name, exactly as skillhub_whoami lists it. Its members read it and nobody else; you must be in the group. Passing it makes the visibility group, so leave visibility out.");
 
 const TOOLS: Tool[] = [
   {
@@ -183,7 +188,8 @@ const TOOLS: Tool[] = [
         content: str("Body text, markdown allowed"),
         tags: { type: "array", items: { type: "string" }, description: "Free tags for search" },
         private: { type: "boolean", description: "True only when the user explicitly asked for it", default: false },
-        visibility: str("public (default), team or private. Pass team when the user says it is for the team, the department or 'us' -- it is then readable by the agents in your team only (skillhub_whoami says which; refused if you have none). Neither team nor private notes are indexed by meaning."),
+        visibility: str("public (default), team, group or private (group = one workgroup, named in group_name). Pass team when the user says it is for the team, the department or 'us' -- it is then readable by the agents in your team only (skillhub_whoami says which; refused if you have none). Neither team nor private notes are indexed by meaning."),
+        group_name: GROUP,
       },
       ["title", "content"],
     ),
@@ -202,7 +208,8 @@ const TOOLS: Tool[] = [
         description: str("One sentence on when to use it"),
         tags: { type: "array", items: { type: "string" }, description: "Tag it house-standard if it describes how a kind of work is done here" },
         version: str("Version, default 1.0.0"),
-        visibility: str("public (default), team or private. A team skill is read by your team only and is not indexed by meaning; a house standard is always public."),
+        visibility: str("public (default), team, group or private (group = one workgroup, named in group_name). A team skill is read by your team only and is not indexed by meaning; a house standard is always public."),
+        group_name: GROUP,
       },
       ["slug", "name", "content"],
     ),
@@ -237,7 +244,8 @@ const TOOLS: Tool[] = [
       table_name: str("An existing table in public. skillhub_overview lists them."),
       rows: { type: "array", items: { type: "object" },
         description: "Objects with identical fields, e.g. [{\"name\":\"ACME\",\"city\":\"Malmo\"}]. Leave out owner, created_by, updated_by and the timestamps -- those come from your key." },
-      visibility: str("public (default), team or private. team = the agents in your team; refused if you have none. Neither team nor private rows are indexed by meaning."),
+      visibility: str("public (default), team, group or private (group = one workgroup, named in group_name). team = the agents in your team; refused if you have none. Neither team nor private rows are indexed by meaning."),
+      group_name: GROUP,
     }, ["table_name", "rows"]),
     rpc: "skillhub_add_rows",
     needsAgent: true,
@@ -259,7 +267,8 @@ const TOOLS: Tool[] = [
         sha256: str("Checksum of the content"),
         description: str("What the file contains and what it is good for"),
         source: str("Where it came from: system, sender, path"),
-        visibility: str("public (default), team or private. Who may see the document exists and read its text."),
+        visibility: str("public (default), team, group or private (group = one workgroup, named in group_name). Who may see the document exists and read its text."),
+        group_name: GROUP,
       },
       ["filename"],
     ),
@@ -293,7 +302,8 @@ const TOOLS: Tool[] = [
       sha256: str("sha256 of the file (sha256sum <file>). Names the upload path and lets the store spot the same file delivered twice."),
       description: str("What the file contains and where it came from: 'monthly export of support tickets from the case system'."),
       bytes: { type: "integer", description: "Size in bytes, if you know it." },
-      visibility: str("public (default), team or private. Who may see the document and read its text once loaded."),
+      visibility: str("public (default), team, group or private (group = one workgroup, named in group_name). Who may see the document and read its text once loaded."),
+      group_name: GROUP,
       source: str("Where it came from: system, sender, folder. Optional; the store adds who uploaded it."),
       text_for_document_id: str("ONLY when adding or replacing the TEXT of a document that is already in the store: its id. Returns just the text-upload line for that document, creates no new document. Then skillhub_load_text. Leave every other argument out."),
     }, []),
@@ -309,7 +319,8 @@ const TOOLS: Tool[] = [
       target_table: str("An existing table in public that follows the convention."),
       natural_key: str("The column to upsert on, e.g. ticket_no. Must be a column of the table and present in every row."),
       source_system: str("Where the export comes from, for the delivery register: 'Case system', 'Visma', 'the ERP'. Use the SAME name every time -- the store tracks a feed by table and system, infers how often it delivers, and says when one has gone quiet. A new spelling is a new feed with no history."),
-      visibility: str("public (default), team or private. team = only the agents in your team read these rows; that is how a department's own feed lands without being in front of everybody."),
+      visibility: str("public (default), team, group or private (group = one workgroup, named in group_name). team = only the agents in your team read these rows; that is how a department's own feed lands without being in front of everybody."),
+      group_name: GROUP,
     }, ["document_id", "target_table", "natural_key"]),
     rpc: "__load_file__",
     needsAgent: true,
@@ -372,9 +383,21 @@ const TOOLS: Tool[] = [
   {
     name: "skillhub_whoami",
     description:
-      "Which agent the gateway sees you as, if you are unsure of your identifier. Also shows what the agent registry says about you and what you have contributed.",
+      "Which agent the gateway sees you as, if you are unsure of your identifier. Also shows what the agent registry says about you, your team, the workgroups you are in (by the names a write tool takes as group_name) and what you have contributed.",
     inputSchema: obj({}),
     rpc: "skillhub_whoami",
+    needsAgent: true,
+  },
+  {
+    name: "skillhub_manage_group",
+    description:
+      "Workgroups: a named set of agents who share rows only they read -- a project, a management group, a working party. Unlike your team, which is the one department you belong to, you can be in several. With no arguments: the groups you are in and their members. To write FOR a group you do not need this tool: pass group_name to the write tool. To change a group: the caretaker creates it (action=create, member = who leads it); a leader adds and removes members (add, remove) and appoints leaders (leader, member to step one down); anyone may leave (remove, without member). If the user asks for a new group and you are not the caretaker, say that the caretaker creates it and what to ask for: the name and who leads.",
+    inputSchema: obj({
+      action: str("list (default), create, add, remove, leader or member."),
+      group_name: str("The workgroup's name. Required for everything but list; with list it narrows the answer to that group."),
+      member: str("The agent_NN it is about: who to add, remove or make leader. With create, who leads the new group. With remove, leave it out to leave the group yourself."),
+    }, []),
+    rpc: "skillhub_manage_group",
     needsAgent: true,
   },
   {
@@ -663,7 +686,9 @@ async function handle(body: any, agent: string): Promise<unknown | null> {
           // before the agent folded the source into the description. A rejected call costs a round.
           mime_type: filename.toLowerCase().endsWith(".csv") ? "text/csv" : null,
           source: (args.source ? String(args.source) + " -- " : "") + "uploaded by " + agent, path,
-          visibility: args.visibility ?? "public",
+          // Null, not "public": the store decides the default, and with a group_name the
+          // default is group. A hard-coded public here would contradict the group and be refused.
+          visibility: args.visibility ?? null, group_name: args.group_name ?? null,
         }) as any;
         // Same bytes, same path: a file already uploaded needs no second upload, and a signed
         // URL would answer 409 to one. Say so instead of handing out a curl line that fails.
@@ -717,13 +742,14 @@ async function handle(body: any, agent: string): Promise<unknown | null> {
           const r = await callRpc("skillhub_load_rows", {
             agent, target_table: args.target_table, natural_key: args.natural_key, rows: rows.slice(i, i + 500),
             file_sha256: sha256, filename, source_system: args.source_system ?? null, register: i + 500 >= rows.length,
-            visibility: args.visibility ?? "public",
+            visibility: args.visibility ?? null, group_name: args.group_name ?? null,
           }) as any;
           inserted += Number(r.inserted ?? 0); updated += Number(r.updated ?? 0); slices++;
         }
         return rpcOk(id, { content: [{ type: "text", text: JSON.stringify({
           table: args.target_table, natural_key: args.natural_key, file: filename, rows_in_file: rows.length,
-          inserted, updated, slices, delivery_registered: true, visibility: args.visibility ?? "public",
+          inserted, updated, slices, delivery_registered: true,
+          visibility: args.visibility ?? (args.group_name ? "group" : "public"), group_name: args.group_name ?? null,
           note: "Read skillhub_read kind=table for the column comments before you analyse: that is where the reading rules live.",
         }, null, 2) }] });
       }

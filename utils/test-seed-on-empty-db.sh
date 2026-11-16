@@ -76,7 +76,7 @@ check "the index-on-write trigger is installed" \
 # receipt can verify.
 # skillhub_load_text, like upload_url and load_file, lives in the MCP server: twenty here.
 check "every skillhub_ function the gateway offers exists" \
-  "select count(distinct proname) from pg_proc where proname like 'skillhub\\_%'" "21"
+  "select count(distinct proname) from pg_proc where proname like 'skillhub\\_%'" "22"
 check "rules are readable" \
   "select (public.skillhub_rules() ? 'placement_rule')::text" "true"
 check "overview answers" \
@@ -435,8 +435,8 @@ check "and the indexer sees the text, cut with the pages as headings" \
 # indexer, which must NOT see it.
 q "update public.agents set team = 'sales' where id in ('agent_01','agent_02')" >/dev/null
 q "update public.agents set team = null where id = 'agent_03'" >/dev/null
-check "existing tables accept team after the widening" \
-  "select (count(*) = 0)::text from pg_constraint c join pg_namespace n on n.oid = c.connamespace where n.nspname = 'public' and c.contype = 'c' and pg_get_constraintdef(c.oid) ilike '%visibility%' and pg_get_constraintdef(c.oid) not ilike '%''team''%'" "true"
+check "existing tables accept team and group after the widening" \
+  "select (count(*) = 0)::text from pg_constraint c join pg_namespace n on n.oid = c.connamespace where n.nspname = 'public' and c.contype = 'c' and c.conname like '%visibility_check' and not (pg_get_constraintdef(c.oid) ilike '%''team''%' and pg_get_constraintdef(c.oid) ilike '%''group''%')" "true"
 q "select public.skillhub_write_note('agent_01','Sales team probe','The price list for the northern region is revised in March.', '{}', false, 'team')" >/dev/null
 check "a team note is stored as one" \
   "select visibility || ':' || owner from public.notes where title='Sales team probe'" "team:agent_01"
@@ -526,6 +526,66 @@ check "an outsider counts none of them, the team-mate counts one" \
 q "drop table public.probe_feed" >/dev/null
 q "delete from public.notes where title='Sales team probe'" >/dev/null
 q "update public.agents set team = null" >/dev/null
+
+# Workgroups (2026-11-16). The second way to share with some and not all: a team is the one
+# department an agent belongs to, a workgroup is something it takes part in, and a group row
+# names its group. The checks follow one note through every read path, as the team checks do,
+# because the rule is only as good as the path that forgot it -- and a store had exactly that:
+# a group feature built in its own database where keyword search honoured the group and
+# nothing else did. They also cover the thing that broke that store on its next boot: the
+# read rule must exist exactly once.
+check "the read rule exists once, not once per era" \
+  "select count(*) || ':' || (select count(*) from pg_proc where proname='visibility_for') from pg_proc where proname='may_read'" "1:1"
+check "only the caretaker creates a workgroup" \
+  "select coalesce((select 'made' from (select public.skillhub_manage_group('agent_01','create','Probe group')) z), '')" "ERROR:  Workgroups are created by the caretaker. Ask for one: say what it is for and who should lead it."
+check "the caretaker creates one and names who leads it" \
+  "select public.skillhub_manage_group('service_role','create','Probe group','agent_01')->>'done'" "Created workgroup \"Probe group\"; agent_01 leads it and adds the members."
+check "someone outside cannot let themselves in, and is not told the group exists" \
+  "select coalesce((select 'in' from (select public.skillhub_manage_group('agent_03','add','Probe group','agent_03')) z), '')" "ERROR:  You (agent_03) do not lead a workgroup named \"Probe group\", so you cannot change who is in it. Its leaders and the caretaker can; skillhub_manage_group with action=list shows the groups you are in."
+check "the leader adds a member" \
+  "select public.skillhub_manage_group('agent_01','add','Probe group','agent_02')->'members'" "[{\"role\": \"leader\", \"agent\": \"agent_01\"}, {\"role\": \"member\", \"agent\": \"agent_02\"}]"
+check "a plain member cannot add another" \
+  "select coalesce((select 'in' from (select public.skillhub_manage_group('agent_02','add','Probe group','agent_03')) z), '')" "ERROR:  You (agent_02) do not lead a workgroup named \"Probe group\", so you cannot change who is in it. Its leaders and the caretaker can; skillhub_manage_group with action=list shows the groups you are in."
+q "select public.skillhub_write_note('agent_01','Group probe','The tender for the northern harbour is priced on Thursday.', '{}', false, null, 'Probe group')" >/dev/null
+check "a note with a group_name and no visibility is a group note" \
+  "select visibility || ':' || group_name || ':' || owner from public.notes where title='Group probe'" "group:Probe group:agent_01"
+check "a member reads it, one outside does not, the caretaker does" \
+  "select (public.skillhub_read('note',(select id::text from public.notes where title='Group probe'),'agent_02') ? 'content')::text || ':' || (public.skillhub_read('note',(select id::text from public.notes where title='Group probe'),'agent_03') ? 'content')::text || ':' || (public.skillhub_read('note',(select id::text from public.notes where title='Group probe'),'service_role') ? 'content')::text" "true:false:true"
+check "keyword search finds it for the member only" \
+  "select (select count(*) from platform.search('harbour', 10, 'agent_02') where title='Group probe') || ':' || (select count(*) from platform.search('harbour', 10, 'agent_03') where title='Group probe')" "1:0"
+check "the query tool counts it for the member only" \
+  "select (public.skillhub_query('agent_02','notes',array['count(*)'],'[[\"title\",\"=\",\"Group probe\"]]')->'rows'->0->>'count') || ':' || (public.skillhub_query('agent_03','notes',array['count(*)'],'[[\"title\",\"=\",\"Group probe\"]]')->'rows'->0->>'count')" "1:0"
+check "the activity log shows the title to the group and hides it outside" \
+  "select (public.skillhub_activity(50,'agent_02')::text like '%Group probe%')::text || ':' || (public.skillhub_activity(50,'agent_03')::text like '%Group probe%')::text || ':' || (public.skillhub_activity(50)::text like '%Group probe%')::text" "true:false:false"
+check "a group note is not offered to the indexer" \
+  "select (count(*) = 0)::text from jsonb_array_elements(public.embed_candidates(1000, 2000)) c where c->>'source'='note' and c->>'id'=(select id::text from public.notes where title='Group probe')" "true"
+check "nobody writes for a group they are not in, and the refusal lists none" \
+  "select coalesce((select 'wrote' from (select public.skillhub_write_note('agent_03','Outsider probe','x', '{}', false, null, 'Probe group')) z), '')" "ERROR:  A group row needs the name of a workgroup you are in, in group_name -- \"Probe group\" is not one. You are in no workgroup; the caretaker creates one and its leader adds members (skillhub_manage_group)."
+check "a mistyped group name is refused with the right ones" \
+  "select coalesce((select 'wrote' from (select public.skillhub_write_note('agent_02','Typo probe','x', '{}', false, null, 'probe grp')) z), '')" "ERROR:  A group row needs the name of a workgroup you are in, in group_name -- \"probe grp\" is not one. Yours: \"Probe group\"."
+check "a group_name beside another visibility is refused, not guessed at" \
+  "select coalesce((select 'wrote' from (select public.skillhub_write_note('agent_02','Mixed probe','x', '{}', false, 'public', 'Probe group')) z), '')" "ERROR:  A group_name goes with visibility = group, and you asked for public. Leave visibility out, or leave group_name out."
+check "rows are added for a group through the argument" \
+  "select public.skillhub_add_rows('agent_02','notes','[{\"title\":\"Group row probe\",\"content\":\"x\"}]'::jsonb, null, 'Probe group')->>'group_name'" "Probe group"
+check "and group_name is not a field an agent sets on the row itself" \
+  "select coalesce((select 'set' from (select public.skillhub_add_rows('agent_02','notes','[{\"title\":\"t\",\"group_name\":\"Probe group\"}]'::jsonb)) z), '')" "ERROR:  You cannot set \"group_name\" -- ownership and timestamps come from the gateway, not from you. Leave it out. Use the visibility argument if the rows should be private, and the group_name argument if they are for a workgroup."
+check "the rows did land as the group's" \
+  "select visibility || ':' || group_name || ':' || owner from public.notes where title='Group row probe'" "group:Probe group:agent_02"
+check "whoami names the groups, by the name a write tool takes" \
+  "select (public.skillhub_whoami('agent_02')->'groups')::text || ':' || (public.skillhub_whoami('agent_03')->'groups')::text" "[{\"role\": \"member\", \"group_name\": \"Probe group\"}]:[]"
+q "select public.create_shared_table('group_probe_tbl','Probe table for the workgroup checks')" >/dev/null
+check "a table made with the template can hold group rows" \
+  "select (select count(*) from pg_attribute a where a.attrelid = 'public.group_probe_tbl'::regclass and a.attname = 'group_name') || ':' || (select count(*) from pg_constraint k where k.conrelid = 'public.group_probe_tbl'::regclass and k.conname = 'group_probe_tbl_group_scoped') || ':' || (select (pg_get_constraintdef(k.oid) ilike '%''group''%')::text from pg_constraint k where k.conrelid = 'public.group_probe_tbl'::regclass and k.conname like '%visibility_check')" "1:1:true"
+check "the only leader cannot step out and leave the group without one" \
+  "select coalesce((select 'left' from (select public.skillhub_manage_group('agent_01','remove','Probe group')) z), '')" "ERROR:  agent_01 is the only leader of \"Probe group\". Appoint another first (action=leader), so the group is not left without anyone who can change it."
+q "select public.skillhub_manage_group('agent_01','remove','Probe group','agent_02')" >/dev/null
+check "once removed, an agent no longer reads the group's note -- but still its own row" \
+  "select (public.skillhub_read('note',(select id::text from public.notes where title='Group probe'),'agent_02') ? 'content')::text || ':' || (public.skillhub_read('note',(select id::text from public.notes where title='Group row probe'),'agent_02') ? 'content')::text" "false:true"
+check "the change log names who removed a member" \
+  "select agent from platform.events where table_name='team_memberships' and operation='delete' order by id desc limit 1" "agent_01"
+check "the SQL-prompt form is the same act under the old name" \
+  "select public.manage_group('Probe group','service_role','add','agent_02')" "Added agent_02 to workgroup \"Probe group\": it now reads the group's rows and can write for the group."
+q "delete from public.notes where title in ('Group probe','Group row probe'); delete from public.team_memberships where group_name='Probe group'; drop table public.group_probe_tbl" >/dev/null
 # Upload tickets (2026-09-22): single-use, ten minutes, one object, atomic claim, hand-back on
 # a failed write, and the pointer-only state made visible. The measurement behind them is in
 # the comment on platform.upload_tickets.

@@ -1233,6 +1233,68 @@ VERIFY 10 is that list.
 
 ---
 
+## 38. Workgroups, and the boot that took a store's own away
+
+A team answers "which department is this agent in" -- one per agent, set by the caretaker, and
+a team row follows its owner's team. It does not answer "who is working on the tender" or
+"what is the management group's". Those cut across departments, an agent is in several at
+once, and the row has to stay the group's when its writer moves. So a second scope: a
+**workgroup** is a named set of agents (`public.team_memberships`), and a row with
+`visibility = 'group'` names its group in `group_name`.
+
+The feature was not designed here first. A store built it in its own database -- its caretaker
+holds raw SQL, by design -- and it worked for two weeks. Then the store was redeployed. The
+seed re-applies the repository's structure on every boot (see 16), and the repository still
+had the read rule with three arguments; the store had replaced it with one taking four, the
+fourth defaulted. After the boot both existed, and Postgres cannot choose between `f(a,b,c)`
+and `f(a,b,c,d default null)` for a three-argument call. Every read tool answered
+
+    function platform.may_read(text, text, text) is not unique
+
+until someone dropped one by hand. The same boot stopped half way for a second reason: a loop
+that widens old visibility checks took the store's own constraint (`notes_group_scoped`) for
+one of the template's and tried to rewrite it. So every seed file after that one was skipped
+-- among them a security fix that had been the reason for the redeploy.
+
+The store's own file had said this would happen, in so many words: *this must live in the
+repo or the feature silently reverts on the next rebuild*. It was right, and it was sitting in
+the store's document table where no boot would ever read it.
+
+What was decided:
+
+- **It is in the seed now**, in general form: the register, `group_name` and its rule on every
+  table that carries visibility (`platform.group_scope`, called by the table template and on
+  each boot), the read rule and the write rule with the extra argument, the old overloads
+  dropped. A store that already has all of it is left as it is; a store half way between --
+  the one above, before or after the manual repair -- is brought to the same place. All three
+  starting points are run against a scratch database before this is deployed anywhere.
+- **Every read path asks about the group, not only one.** The store's version passed the
+  group to keyword search and nowhere else, so a member found a group note by its words and
+  then could not read it. `skillhub_read`, `skillhub_query`, the activity feed and search now
+  all pass it; the change log records a group row's group so the feed can.
+- **Writing for a group is an argument, `group_name`, on the write tools** -- and it is
+  refused unless the writer is in that group. A mistyped name would otherwise produce a row
+  only its writer can read, which is a row that vanished. The refusal lists the writer's own
+  groups and reads the same whether the named group exists or not.
+- **Who changes a group.** The caretaker creates one and names who leads it; leaders add and
+  remove members; anyone may leave. Being added is being let in to read, so it is decided by
+  someone already answerable for the group. The store's version named one person in the
+  function body; a role in the register does the same work without the repository knowing
+  anybody's name. `public.manage_group` is kept as the SQL-prompt form because that store's
+  caretaker knows it by that name.
+- **Group rows are not indexed by meaning**, like team and private rows: the index has no
+  notion of who is asking.
+
+The lesson is not about workgroups. **A store's database and the repository are two copies of
+the structure, and only one of them survives a boot.** The caretaker can build in the database
+-- that is what the raw SQL door is for -- but what it builds in the store's own functions and
+rules has to come back here before the next deploy, or the deploy removes it or collides with
+it. Tables of the store's own are safe; the seed does not touch them. And before a deploy to a
+store somebody else administers: ask what that database has that the repository does not, and
+run the seed against a copy of it, not only against an empty one.
+
+---
+
 ## What this does not do yet
 
 Named, measured where possible, and deliberately not built:

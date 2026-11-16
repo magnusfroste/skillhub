@@ -23,6 +23,25 @@ end $$;
 --    columns, row security, the timestamp trigger and comments in one step:
 --      select public.create_shared_table('notes', 'Free-form notes per agent');
 --    Then add your own columns with ALTER TABLE.
+--
+--    group_name and its rule are added by platform.group_scope rather than written into the
+--    create statement, so that one path serves the table made today and the table made last
+--    year: the template is called again for existing tables on every boot, and `create table
+--    if not exists` adds nothing to a table that is already there.
+create schema if not exists platform;
+create or replace function platform.group_scope(table_name text) returns void
+language plpgsql as $$
+declare rule text := left(table_name, 50) || '_group_scoped';
+begin
+  execute format('alter table public.%I add column if not exists group_name text', table_name);
+  if not exists (select 1 from pg_constraint c
+                  where c.conrelid = format('public.%I', table_name)::regclass and c.conname = rule) then
+    execute format('alter table public.%I add constraint %I check (group_name is null or visibility = ''group'')', table_name, rule);
+  end if;
+  execute format('comment on column public.%I.group_name is %L', table_name, 'The workgroup this row is for, when visibility = group. Null otherwise. Readable by the group''s members (public.team_memberships).');
+end $$;
+comment on function platform.group_scope(text) is 'Give a table the group_name column and the rule that it is set only on a group row. Safe to repeat. Called by the table template and, for every table that carries visibility, on each boot.';
+
 create or replace function public.create_shared_table(table_name text, description text default null)
 returns void language plpgsql as $$
 begin
@@ -30,12 +49,13 @@ begin
     create table if not exists public.%1$I (
       id          uuid primary key default gen_random_uuid(),
       owner       text not null,
-      visibility  text not null default 'public' check (visibility in ('public','team','private')),
+      visibility  text not null default 'public' check (visibility in ('public','team','group','private')),
       created_by  text not null,
       updated_by  text not null,
       created_at  timestamptz not null default now(),
       updated_at  timestamptz not null default now()
     )$f$, table_name);
+  perform platform.group_scope(table_name);
   execute format('alter table public.%I enable row level security', table_name);
   execute format('drop trigger if exists set_updated_at on public.%I', table_name);
   execute format('create trigger set_updated_at before update on public.%I for each row execute function public.set_updated_at()', table_name);
@@ -44,7 +64,7 @@ begin
     execute format('comment on table public.%I is %L', table_name, description);
   end if;
   execute format('comment on column public.%I.owner is %L', table_name, 'The agent identifier, agent_NN. Set by the agent on insert.');
-  execute format('comment on column public.%I.visibility is %L', table_name, 'public = everyone may read, team = agents in the owner''s team (public.agents.team), private = the owner only. The caretaker reads all three.');
+  execute format('comment on column public.%I.visibility is %L', table_name, 'public = everyone may read, team = agents in the owner''s team (public.agents.team), group = members of the workgroup named in group_name, private = the owner only. The caretaker reads all four.');
   execute format('comment on column public.%I.created_by is %L', table_name, 'Who created the row. Set by the agent.');
   execute format('comment on column public.%I.updated_by is %L', table_name, 'Who last changed the row. Set by the agent on every update.');
 end $$;
@@ -109,7 +129,63 @@ create schema if not exists platform;   -- also created below; the functions nee
 create or replace function platform.team_of(agent_id text) returns text
 language sql stable as $$ select a.team from public.agents a where a.id = agent_id $$;
 
-create or replace function platform.may_read(vis text, owner text, agent text) returns boolean
+-- Workgroups (2026-11-16): the second way to share with some and not all. A team is where
+-- an agent BELONGS -- one per agent, set by the caretaker, and a team row follows its owner's
+-- team. A workgroup is what an agent TAKES PART IN -- any number per agent, and a group row
+-- names its group in group_name, so it stays the group's when its writer changes team.
+--
+-- The register has no convention columns on purpose, like public.agents: it says who is in
+-- what, and the only door to it is skillhub_manage_group. That omission is also why the DDL
+-- guard has to be told: on a store that already runs, the guard is up when this statement
+-- first arrives, and it refuses a table in public without owner and visibility. The setting
+-- lasts for this block alone.
+--
+-- Why it is in the seed at all. A store built the feature in its own database, and the next
+-- boot put the repository's read rule back beside the store's: two functions one call could
+-- mean, and every read tool answered "function platform.may_read(text, text, text) is not
+-- unique" until someone removed one by hand. Structure a store depends on lives here, or the
+-- next boot takes it away.
+do $$
+begin
+  perform set_config('platform.bypass', 'on', true);
+  create table if not exists public.team_memberships (
+    group_name text not null,
+    agent      text not null,
+    role       text not null default 'member' check (role in ('member','leader')),
+    created_by text not null,
+    created_at timestamptz not null default now(),
+    updated_by text not null,
+    updated_at timestamptz not null default now(),
+    primary key (group_name, agent)
+  );
+end $$;
+alter table public.team_memberships enable row level security;
+drop trigger if exists set_updated_at on public.team_memberships;
+create trigger set_updated_at before update on public.team_memberships
+  for each row execute function public.set_updated_at();
+comment on table public.team_memberships is
+  'Who takes part in which workgroup, one row per group and agent. Not the same as public.agents.team, which is the one team an agent belongs to. A row with visibility = group and this group_name is readable by the agents listed here. Changed only through skillhub_manage_group: the caretaker creates a group, its leaders add and remove members.';
+comment on column public.team_memberships.group_name is 'The workgroup''s name, free text. The same name on several rows is one group.';
+comment on column public.team_memberships.agent      is 'The agent identifier, agent_NN, or service_role when the caretaker takes part.';
+comment on column public.team_memberships.role       is 'leader or member. A leader may add and remove the group''s members; both read the group''s rows.';
+comment on column public.team_memberships.created_by is 'Who added the membership. Comes from the gateway.';
+comment on column public.team_memberships.updated_by is 'Who last changed the membership. Comes from the gateway.';
+
+create or replace function platform.in_group(agent text, group_name text) returns boolean
+language sql stable as $$
+  select exists (select 1 from public.team_memberships m
+                  where m.group_name = in_group.group_name and m.agent = in_group.agent)
+$$;
+comment on function platform.in_group(text, text) is 'Is this agent a member of this workgroup. Asked by the read rule and by the write rule.';
+
+-- The fourth argument has a default, so a caller that passes three still gets an answer --
+-- for a row that is not a group row, the same answer as before. That is also why the
+-- three-argument function has to GO rather than stay beside this one: Postgres cannot choose
+-- between f(a,b,c) and f(a,b,c,d default null) for a three-argument call, and refuses it.
+-- Dropped without cascade: if something in a store was built on the old one, this stops the
+-- seed and says so, which is better than removing what the store built.
+drop function if exists platform.may_read(text, text, text);
+create or replace function platform.may_read(vis text, owner text, agent text, group_name text default null) returns boolean
 language sql stable as $$
   select coalesce(vis, 'public') = 'public'
       or agent = 'service_role'
@@ -117,18 +193,43 @@ language sql stable as $$
       or (vis = 'team' and agent is not null
           and platform.team_of(owner) is not null
           and platform.team_of(owner) = platform.team_of(agent))
+      or (vis = 'group' and agent is not null and group_name is not null
+          and platform.in_group(agent, group_name))
 $$;
-comment on function platform.may_read(text, text, text) is 'May this agent read a row with this visibility and owner. public: anyone. private: the owner. team: agents in the owner''s team. The caretaker: everything. Every read path asks this; nothing decides it on its own.';
+comment on function platform.may_read(text, text, text, text) is 'May this agent read a row with this visibility, owner and group. public: anyone. private: the owner. team: agents in the owner''s team. group: members of the workgroup in group_name. The caretaker: everything. Every read path asks this; nothing decides it on its own. A read path that leaves group_name out shows a group row to its owner only.';
 
 -- And the one place a write tool decides what visibility a new row gets. `team` from an
 -- agent with no team is refused rather than stored: a team row nobody can read is a row
 -- that vanished, and the writer would not know.
-create or replace function platform.visibility_for(agent text, wanted text, private boolean default false) returns text
+--
+-- A group row is the same kind of promise: it is stored only when the writer is in the group
+-- it names, so nobody can put a row in front of a group they cannot see into, and a mistyped
+-- name is a refusal that lists the right ones instead of a row readable by its writer alone.
+-- Passing a group_name and no visibility means group -- the one thing it can mean. One
+-- message for "no such group" and "not yours", so the refusal does not say which groups exist.
+drop function if exists platform.visibility_for(text, text, boolean);
+create or replace function platform.visibility_for(agent text, wanted text, private boolean default false, group_name text default null) returns text
 language plpgsql stable as $$
-declare v text := coalesce(nullif(btrim(wanted), ''), case when private then 'private' else 'public' end);
+declare
+  g text := nullif(btrim(group_name), '');
+  v text := coalesce(nullif(btrim(wanted), ''),
+                     case when g is not null then 'group' when private then 'private' else 'public' end);
 begin
-  if v not in ('public', 'team', 'private') then
-    raise exception 'visibility must be public, team or private, not "%".', v;
+  if v not in ('public', 'team', 'group', 'private') then
+    raise exception 'visibility must be public, team, group or private, not "%".', v;
+  end if;
+  if g is not null and v <> 'group' then
+    raise exception 'A group_name goes with visibility = group, and you asked for %. Leave visibility out, or leave group_name out.', v;
+  end if;
+  if v = 'group' and (g is null or (agent <> 'service_role' and not platform.in_group(agent, g))
+                      or (agent = 'service_role' and not exists (select 1 from public.team_memberships m where m.group_name = g))) then
+    raise exception '%', format(
+      'A group row needs the name of a workgroup %s, in group_name -- %s. %s',
+      case when agent = 'service_role' then 'that exists' else 'you are in' end,
+      case when g is null then 'none was given' else format('"%s" is not one', g) end,
+      coalesce((select 'Yours: ' || string_agg(format('"%s"', m.group_name), ', ' order by m.group_name) || '.'
+                  from public.team_memberships m where m.agent = visibility_for.agent),
+               'You are in no workgroup; the caretaker creates one and its leader adds members (skillhub_manage_group).'));
   end if;
   if v = 'team' and platform.team_of(agent) is null then
     -- The caretaker has no team on purpose, and a team row it owned would be readable by
@@ -141,7 +242,7 @@ begin
   end if;
   return v;
 end $$;
-comment on function platform.visibility_for(text, text, boolean) is 'The visibility a write tool stores: the one asked for, else private when that flag is set, else public. Refuses team from an agent that has none.';
+comment on function platform.visibility_for(text, text, boolean, text) is 'The visibility a write tool stores: the one asked for, else group when a group_name is given, else private when that flag is set, else public. Refuses team from an agent that has none, and group from an agent that is not in the group named.';
 comment on column public.agents.name is 'The person''s name, where known.';
 comment on column public.agents.role is 'What this person does, in words, for the others to read in who_is_here: "sales, northern region", "system -- bulk loading, migrations, tidying". Decides nothing. The column that decides who reads a team row is team.';
 insert into public.agents (id) values ('agent_01'),('agent_02'),('agent_03'),('agent_04'),('agent_05'),
@@ -231,9 +332,9 @@ values (0, 'the conventions themselves', $md$---
 
     - Read whole objects with `skillhub_read` rather than working from a search excerpt.
     - The house tools filter on ownership for you: a private row belonging to another agent is
-      simply not there, and a team row is there only if you are in that team. If you read
-      with `execute_sql` instead, filter yourself: `where platform.may_read(visibility, owner,
-      '<your identifier>')`.
+      simply not there, a team row is there only if you are in that team, and a group row
+      only if you are in that workgroup. If you read with `execute_sql` instead, filter
+      yourself: `where platform.may_read(visibility, owner, '<your identifier>', group_name)`.
     - Start from `skillhub_overview`. Tables and columns carry comments that explain them.
 
     ## Writing
@@ -243,6 +344,13 @@ values (0, 'the conventions themselves', $md$---
       the caretaker put in the agents table; `skillhub_whoami` says which. Neither private
       nor team rows are indexed for semantic search: they are found by their words and by
       their owner, not by meaning. The caretaker reads everything, private included.
+    - For a workgroup -- a project, a management group, a working party -- pass
+      `group_name` to the write tool and leave visibility out: the row is then read by the
+      group's members and nobody else. `skillhub_whoami` lists your workgroups by name, and
+      the name has to be spelled the same. You can be in several groups and one team; the
+      team is where you belong, a group is what you take part in. The caretaker creates a
+      group and its leaders add members, with `skillhub_manage_group`. Group rows are not
+      indexed for semantic search either.
     - On insert: fill `owner`, `created_by` and `updated_by` with your identifier.
     - On update: set `updated_by`. Leave `owner` and `created_by` alone.
     - Never change or delete another agent's rows. Public rows may be edited, but write down what

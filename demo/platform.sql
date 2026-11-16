@@ -29,6 +29,10 @@ create table if not exists platform.events (
   visibility  text,
   summary     text
 );
+-- The row's workgroup, when it is a group row: the activity feed asks the same read rule as
+-- everything else, and without the group here a group row's trace would be shown to its
+-- writer alone -- the members would not see that anything had happened in their own group.
+alter table platform.events add column if not exists group_name text;
 create index if not exists events_at_idx on platform.events (at desc);
 create index if not exists events_agent_idx on platform.events (agent, at desc);
 comment on table platform.events is 'Who wrote what, when. Filled by a trigger on every table made with create_shared_table().';
@@ -40,6 +44,7 @@ declare
   r record;
   a text;
   vis text;
+  grp text;
   rid text;
   txt text;
 begin
@@ -57,11 +62,14 @@ begin
   begin a := coalesce(to_jsonb(r) ->> 'updated_by', to_jsonb(r) ->> 'created_by', to_jsonb(r) ->> 'owner', to_jsonb(r) ->> 'author_name'); exception when others then a := null; end;
   begin vis := to_jsonb(r) ->> 'visibility'; exception when others then vis := null; end;
   begin rid := to_jsonb(r) ->> 'id'; exception when others then rid := null; end;
+  -- Only a group row's group: the register of memberships has a group_name too and no
+  -- visibility, and its changes are for everyone to see.
+  grp := case when vis = 'group' then to_jsonb(r) ->> 'group_name' end;
   begin
     txt := coalesce(to_jsonb(r) ->> 'title', to_jsonb(r) ->> 'name', to_jsonb(r) ->> 'slug');
   exception when others then txt := null; end;
-  insert into platform.events (table_name, operation, row_id, agent, visibility, summary)
-  values (tg_table_name, lower(tg_op), rid, a, vis, left(txt, 200));
+  insert into platform.events (table_name, operation, row_id, agent, visibility, group_name, summary)
+  values (tg_table_name, lower(tg_op), rid, a, vis, grp, left(txt, 200));
   return null;
 end $$;
 
@@ -134,19 +142,20 @@ begin
     create table if not exists public.%1$I (
       id          uuid primary key default gen_random_uuid(),
       owner       text not null,
-      visibility  text not null default 'public' check (visibility in ('public','team','private')),
+      visibility  text not null default 'public' check (visibility in ('public','team','group','private')),
       created_by  text not null,
       updated_by  text not null,
       created_at  timestamptz not null default now(),
       updated_at  timestamptz not null default now()
     )$f$, table_name);
+  perform platform.group_scope(table_name);   -- group_name and its rule; see conventions.sql
   execute format('alter table public.%I enable row level security', table_name);
   execute format('drop trigger if exists set_updated_at on public.%I', table_name);
   execute format('create trigger set_updated_at before update on public.%I for each row execute function public.set_updated_at()', table_name);
   execute format('create index if not exists %I on public.%I (owner, visibility)', table_name || '_owner_visibility_idx', table_name);
   execute format('comment on table public.%I is %L', table_name, description);
   execute format('comment on column public.%I.owner is %L', table_name, 'The agent identifier, agent_NN. Set by the agent on insert.');
-  execute format('comment on column public.%I.visibility is %L', table_name, 'public = everyone may read, team = agents in the owner''s team (public.agents.team), private = the owner only. The caretaker reads all three.');
+  execute format('comment on column public.%I.visibility is %L', table_name, 'public = everyone may read, team = agents in the owner''s team (public.agents.team), group = members of the workgroup named in group_name, private = the owner only. The caretaker reads all four.');
   execute format('comment on column public.%I.created_by is %L', table_name, 'Who created the row. Set by the agent.');
   execute format('comment on column public.%I.updated_by is %L', table_name, 'Who last changed the row. Set by the agent on every update.');
   perform platform.attach_change_log(table_name);
@@ -165,6 +174,12 @@ end $$;
 -- under the same name: with a group note present the add failed and the seed stopped here on
 -- every boot, every later file skipped; with none present it would have replaced the store's
 -- rule without a word. A constraint this file did not write is not this file's to change.
+--
+-- Since 2026-11-16 the value it widens to is group as well as team (workgroups, see
+-- conventions.sql), so "up to date" now means the check names group. The second loop gives
+-- every table that carries a text visibility column its group_name and the rule beside it --
+-- the tables agents made with the template before that date, and the skill library, which
+-- is not made with the template at all.
 do $$
 declare r record; allowed text;
 begin
@@ -173,19 +188,38 @@ begin
     from pg_constraint c join pg_namespace n on n.oid = c.connamespace
     where n.nspname = 'public' and c.contype = 'c'
       and pg_get_constraintdef(c.oid) ilike '%visibility%'
-      and pg_get_constraintdef(c.oid) not ilike '%''team''%'
+      and pg_get_constraintdef(c.oid) not ilike '%''group''%'
       and (select array_agg(a.attname::text) from pg_attribute a
            where a.attrelid = c.conrelid and a.attnum = any (c.conkey)) = array['visibility']
       and not exists (select 1 from regexp_matches(pg_get_constraintdef(c.oid), '''([^'']*)''', 'g') m
-                      where m[1] not in ('public', 'unlisted', 'private'))
+                      where m[1] not in ('public', 'team', 'unlisted', 'private'))
   loop
-    allowed := case when r.name = 'skill_library' then '''public'',''team'',''unlisted'',''private'''
-                    else '''public'',''team'',''private''' end;
+    allowed := case when r.name = 'skill_library' then '''public'',''team'',''group'',''unlisted'',''private'''
+                    else '''public'',''team'',''group'',''private''' end;
     execute format('alter table %s drop constraint %I', r.rel, r.conname);
     execute format('alter table %s add constraint %I check (visibility in (%s))', r.rel, r.conname, allowed);
-    raise notice 'visibility on % now allows team', r.rel;
+    raise notice 'visibility on % now allows team and group', r.rel;
+  end loop;
+
+  for r in
+    select c.relname as name
+    from pg_class c join pg_namespace n on n.oid = c.relnamespace
+    join pg_attribute a on a.attrelid = c.oid and a.attname = 'visibility'
+                       and a.attnum > 0 and not a.attisdropped and a.atttypid = 'text'::regtype
+    where n.nspname = 'public' and c.relkind = 'r'
+      and (not exists (select 1 from pg_attribute g where g.attrelid = c.oid and g.attname = 'group_name'
+                                                      and g.attnum > 0 and not g.attisdropped)
+           or not exists (select 1 from pg_constraint k where k.conrelid = c.oid
+                                                          and k.conname = left(c.relname, 50) || '_group_scoped'))
+  loop
+    perform platform.group_scope(r.name);
+    raise notice '% can now hold group rows', r.name;
   end loop;
 end $$;
+
+-- The workgroup register logs its changes like any shared table. Attached here and not in
+-- conventions.sql, where the table is made, because the log is defined in this file.
+select platform.attach_change_log('team_memberships');
 
 -- ---------------------------------------------------------------------------
 -- 3) Catalog: what exists, who owns it, when it last changed.

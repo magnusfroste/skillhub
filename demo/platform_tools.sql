@@ -143,12 +143,12 @@ begin
                       order by string_to_array(v.version,'.')::int[] desc)
                 from public.skill_library v
                where v.slug = skillhub_read.id
-                 and platform.may_read(v.visibility, v.author_name, skillhub_read.agent)) as versions,
+                 and platform.may_read(v.visibility, v.author_name, skillhub_read.agent, v.group_name)) as versions,
              case when skillhub_read.version is null then 'This is the current version. "versions" lists the others; read one with version=, and cite the version you actually read.'
                   else 'You asked for this version by name. The current one may say something else -- check "versions".' end as note
       from public.skill_library s
       where s.slug = skillhub_read.id
-        and platform.may_read(s.visibility, s.author_name, skillhub_read.agent)
+        and platform.may_read(s.visibility, s.author_name, skillhub_read.agent, s.group_name)
         and (skillhub_read.version is null or s.version = skillhub_read.version)
       -- Newest version, by number and not by luck. Measured 2026-09-12: with two versions
       -- present this returned whichever row came first physically, so publishing an
@@ -164,10 +164,10 @@ begin
   elsif kind = 'note' then
     select to_jsonb(x) into j from (
       select 'note' as kind, n.id::text, n.title, n.content, n.tags,
-             n.owner, n.visibility, n.updated_at::timestamp(0) as updated
+             n.owner, n.visibility, n.group_name, n.updated_at::timestamp(0) as updated
       from public.notes n
       where n.id::text = skillhub_read.id
-        and platform.may_read(n.visibility, n.owner, skillhub_read.agent)) x;
+        and platform.may_read(n.visibility, n.owner, skillhub_read.agent, n.group_name)) x;
   elsif kind = 'document' then
     select to_jsonb(x) into j from (
       select 'document' as kind, d.id::text, d.filename, d.description,
@@ -177,7 +177,7 @@ begin
              d.content_loaded_at::timestamp(0) as text_loaded
       from public.documents d
       where d.id::text = skillhub_read.id
-        and platform.may_read(d.visibility, d.owner, skillhub_read.agent)) x;
+        and platform.may_read(d.visibility, d.owner, skillhub_read.agent, d.group_name)) x;
     -- The text, when loaded: whole if it is short, otherwise by pages -- a 300-page manual
     -- is not something to hand a model in one piece, and a citation is a page anyway.
     if j is not null and (j->>'text_missing') = 'false' then
@@ -304,7 +304,7 @@ begin
            case when count(*) = 1 then max(coalesce(e.summary,''))
                 else left(string_agg(distinct coalesce(e.summary,''), ', '), 120) end as what
     from platform.events e
-    where platform.may_read(e.visibility, e.agent, skillhub_activity.agent)
+    where platform.may_read(e.visibility, e.agent, skillhub_activity.agent, e.group_name)
     group by date_trunc('minute', e.at), e.agent, e.operation, e.table_name
     order by 1 desc
     limit max_rows) x;
@@ -327,30 +327,179 @@ language sql stable security definer set search_path = public, platform as $$
     'team_note', case when platform.team_of(agent) is null
       then 'No team: you read public rows and your own, and cannot write team rows. The caretaker sets teams in the agents table.'
       else format('Rows with visibility = team are shared with everyone whose team is %s.', platform.team_of(agent)) end,
+    -- The workgroups, by name, because the name is what a write tool has to be given: a
+    -- group row is stored with group_name = one of these, spelled the same.
+    'groups', coalesce((select jsonb_agg(jsonb_build_object('group_name', m.group_name, 'role', m.role) order by m.group_name)
+                          from public.team_memberships m where m.agent = skillhub_whoami.agent), '[]'::jsonb),
+    'groups_note', case when exists (select 1 from public.team_memberships m where m.agent = skillhub_whoami.agent)
+      then 'To write for a workgroup, pass group_name = one of these names to the write tool; its members read the row, nobody else. skillhub_manage_group shows who they are.'
+      else 'No workgroup. The caretaker creates one and its leaders add members, with skillhub_manage_group.' end,
     'your_writes', (select coalesce(jsonb_object_agg(table_name, n), '{}'::jsonb)
                     from (select table_name, count(*) n from platform.events
                           where platform.events.agent = skillhub_whoami.agent group by table_name) x));
 $$;
 
 -- ---------------------------------------------------------------------------
+-- Workgroups: who is in which, and the one door for changing it.
+--
+-- Who may do what, and why it is this and not more. The caretaker creates a group and may
+-- do everything in every group. A group's leaders add and remove its members and appoint
+-- other leaders. Anyone may leave. Nobody else changes anything -- being added to a group is
+-- being let in to read what the group wrote, so it is decided by someone already answerable
+-- for the group, never by the one who wants in. Teams (public.agents.team) are not touched
+-- here; they stay the caretaker's.
+--
+-- A refusal to someone outside a group reads the same whether the group exists or not, so
+-- the tool cannot be used to find out which groups there are.
+-- ---------------------------------------------------------------------------
+create or replace function public.skillhub_manage_group(
+  agent text, action text default 'list', group_name text default null,
+  member text default null) returns jsonb
+language plpgsql security definer set search_path = public, platform as $$
+declare
+  actor     text := agent;
+  act       text := lower(coalesce(nullif(btrim(action), ''), 'list'));
+  g         text := nullif(btrim(group_name), '');
+  mem       text := nullif(lower(btrim(member)), '');
+  caretaker boolean := (agent = 'service_role');
+  leads     boolean;
+  said      text;
+begin
+  if actor is null or actor = '' then raise exception 'No agent identity from the gateway.'; end if;
+  if act not in ('list', 'create', 'add', 'remove', 'leader', 'member') then
+    raise exception 'action must be list, create, add, remove, leader or member, not "%".', act;
+  end if;
+
+  if act = 'list' then
+    return jsonb_build_object(
+      'groups', coalesce((
+        select jsonb_agg(x.entry order by x.entry ->> 'group_name') from (
+          select jsonb_build_object(
+                   'group_name', m.group_name,
+                   'members', jsonb_agg(jsonb_build_object('agent', m.agent, 'name', a.name, 'role', m.role)
+                                        order by (m.role = 'leader') desc, m.agent)) as entry
+            from public.team_memberships m left join public.agents a on a.id = m.agent
+           where (g is null or m.group_name = g)
+             and (caretaker or platform.in_group(actor, m.group_name))
+           group by m.group_name) x), '[]'::jsonb),
+      'note', case when caretaker then 'Every workgroup. You create them (action=create, optionally member=<the first leader>); a leader then adds members.'
+                   else 'The workgroups you are in. To write for one, pass its name as group_name to a write tool. A leader changes the members with action=add / remove.' end);
+  end if;
+
+  if g is null then raise exception 'group_name is required for action=%.', act; end if;
+  if length(g) > 80 then raise exception 'A workgroup name is at most 80 characters; this one is %.', length(g); end if;
+
+  if act = 'create' then
+    if not caretaker then
+      raise exception 'Workgroups are created by the caretaker. Ask for one: say what it is for and who should lead it.';
+    end if;
+    if exists (select 1 from public.team_memberships m where m.group_name = g) then
+      raise exception 'Workgroup "%" already exists. Use action=add, remove or leader to change it.', g;
+    end if;
+    mem := coalesce(mem, actor);
+    if not exists (select 1 from public.agents a where a.id = mem and a.active) then
+      raise exception '"%" is not an active agent in the agents table, so it cannot lead a group.', mem;
+    end if;
+    insert into public.team_memberships (group_name, agent, role, created_by, updated_by)
+    values (g, mem, 'leader', actor, actor);
+    said := format('Created workgroup "%s"; %s leads it and adds the members.', g, mem);
+  else
+    leads := exists (select 1 from public.team_memberships m
+                      where m.group_name = g and m.agent = actor and m.role = 'leader');
+    -- Leaving is the one thing a plain member may do.
+    if not (caretaker or leads or (act = 'remove' and coalesce(mem, actor) = actor and platform.in_group(actor, g))) then
+      raise exception 'You (%) do not lead a workgroup named "%", so you cannot change who is in it. Its leaders and the caretaker can; skillhub_manage_group with action=list shows the groups you are in.', actor, g;
+    end if;
+    if not exists (select 1 from public.team_memberships m where m.group_name = g) then
+      raise exception 'There is no workgroup "%". Create it first with action=create.', g;
+    end if;
+    mem := coalesce(mem, case when act = 'remove' then actor end);
+    if mem is null then raise exception 'member is required for action=%: the agent_NN it is about.', act; end if;
+
+    if act = 'add' then
+      if not exists (select 1 from public.agents a where a.id = mem and a.active) then
+        raise exception '"%" is not an active agent in the agents table. skillhub_overview lists who is.', mem;
+      end if;
+      if platform.in_group(mem, g) then raise exception '% is already in workgroup "%".', mem, g; end if;
+      insert into public.team_memberships (group_name, agent, role, created_by, updated_by)
+      values (g, mem, 'member', actor, actor);
+      said := format('Added %s to workgroup "%s": it now reads the group''s rows and can write for the group.', mem, g);
+    elsif not platform.in_group(mem, g) then
+      raise exception '% is not in workgroup "%".', mem, g;
+    elsif act = 'leader' then
+      update public.team_memberships m set role = 'leader', updated_by = actor
+       where m.group_name = g and m.agent = mem;
+      said := format('%s now leads workgroup "%s" as well.', mem, g);
+    else
+      -- remove, or member (step down from leader): neither may leave a group that still has
+      -- people in it without anyone who can change it.
+      if (select m.role from public.team_memberships m where m.group_name = g and m.agent = mem) = 'leader'
+         and (select count(*) from public.team_memberships m where m.group_name = g and m.role = 'leader') = 1
+         and (act = 'member' or (select count(*) from public.team_memberships m where m.group_name = g) > 1) then
+        raise exception '% is the only leader of "%". Appoint another first (action=leader), so the group is not left without anyone who can change it.', mem, g;
+      end if;
+      if act = 'member' then
+        update public.team_memberships m set role = 'member', updated_by = actor
+         where m.group_name = g and m.agent = mem;
+        said := format('%s is now a member of "%s", no longer a leader.', mem, g);
+      else
+        if (select count(*) from public.team_memberships m where m.group_name = g) = 1 then
+          raise exception '% is the last one in "%"; removing it would end the group while its rows remain. Ending a group is the caretaker''s act, in SQL: its rows then stay readable to their owners and the caretaker only.', mem, g;
+        end if;
+        -- The update first, so the change log names who removed the row: the log reads the
+        -- row's own updated_by, and a deleted row can only say what it last held.
+        update public.team_memberships m set updated_by = actor where m.group_name = g and m.agent = mem;
+        delete from public.team_memberships m where m.group_name = g and m.agent = mem;
+        said := format('Removed %s from workgroup "%s": it no longer reads the group''s rows, except the ones it wrote itself.', mem, g);
+      end if;
+    end if;
+  end if;
+
+  return jsonb_build_object('done', said, 'group_name', g,
+    'members', (select jsonb_agg(jsonb_build_object('agent', m.agent, 'role', m.role) order by (m.role = 'leader') desc, m.agent)
+                  from public.team_memberships m where m.group_name = g));
+end $$;
+comment on function public.skillhub_manage_group(text, text, text, text) is
+  'Workgroups: list the ones you are in and their members, and change membership. action = list | create | add | remove | leader | member. The caretaker creates groups and may do everything; a group''s leaders add and remove members; anyone may leave. Teams are not managed here.';
+revoke all on function public.skillhub_manage_group(text, text, text, text) from public;
+grant execute on function public.skillhub_manage_group(text, text, text, text) to service_role, postgres;
+
+-- The same act for someone at an SQL prompt, under the name a store used before workgroups
+-- were in the repository. One implementation: this only passes its arguments on, so the
+-- rules above are the rules here too. Replaces that store's own function of the same name,
+-- which named one person in its body.
+create or replace function public.manage_group(group_name text, actor text, action text, member text default null)
+returns text language sql as $$
+  select public.skillhub_manage_group(actor, action, group_name, member) ->> 'done'
+$$;
+comment on function public.manage_group(text, text, text, text) is
+  'skillhub_manage_group for an SQL prompt: select public.manage_group(''<group>'', ''service_role'', ''add'', ''agent_05''). Returns the sentence saying what was done.';
+revoke all on function public.manage_group(text, text, text, text) from public;
+grant execute on function public.manage_group(text, text, text, text) to service_role, postgres;
+
+-- ---------------------------------------------------------------------------
 -- Writing tools. Identity is a parameter the edge function fills from the gateway's
 -- verified header, never something the agent states -- these fail closed without it.
 -- ---------------------------------------------------------------------------
 drop function if exists public.skillhub_write_note(text, text, text, text[], boolean);
+drop function if exists public.skillhub_write_note(text, text, text, text[], boolean, text);
 create or replace function public.skillhub_write_note(
   agent text, title text, content text,
-  tags text[] default '{}', private boolean default false, visibility text default null) returns jsonb
+  tags text[] default '{}', private boolean default false, visibility text default null,
+  group_name text default null) returns jsonb
 language plpgsql security definer set search_path = public, platform as $$
 declare new_id uuid; vis text;
 begin
   if agent is null or agent = '' then raise exception 'No agent identity from the gateway.'; end if;
   if title is null or btrim(title) = '' then raise exception 'Title is required.'; end if;
-  vis := platform.visibility_for(agent, visibility, private);
-  insert into public.notes (owner, created_by, updated_by, title, content, tags, visibility)
-  values (agent, agent, agent, btrim(title), coalesce(content,''), coalesce(tags,'{}'), vis)
+  vis := platform.visibility_for(agent, visibility, private, skillhub_write_note.group_name);
+  insert into public.notes (owner, created_by, updated_by, title, content, tags, visibility, group_name)
+  values (agent, agent, agent, btrim(title), coalesce(content,''), coalesce(tags,'{}'), vis,
+          case when vis = 'group' then btrim(skillhub_write_note.group_name) end)
   returning id into new_id;
   return jsonb_build_object('id', new_id, 'title', btrim(title), 'owner', agent, 'visibility', vis,
     'note', case
+      when vis = 'group' then format('Shared with workgroup "%s": its members read it, nobody else. Group notes are found by their words, not by meaning.', btrim(skillhub_write_note.group_name))
       when vis = 'private' then 'Private notes are never indexed, so nobody can find this by meaning -- including you.'
       when vis = 'team' then format('Shared with team %s. Team notes are found by their words, not by meaning.', platform.team_of(agent))
       -- Measured 2026-09-19: told "write a note for the team", an agent in team sales wrote
@@ -360,14 +509,16 @@ begin
 end $$;
 
 drop function if exists public.skillhub_publish_skill(text, text, text, text, text, text[], text);
+drop function if exists public.skillhub_publish_skill(text, text, text, text, text, text[], text, text);
 create or replace function public.skillhub_publish_skill(
   agent text, slug text, name text, content text,
   description text default '', tags text[] default '{}', version text default '1.0.0',
-  visibility text default 'public') returns jsonb
+  visibility text default null, group_name text default null) returns jsonb
 language plpgsql security definer set search_path = public, platform as $$
 declare
   existing_author text;
   newest text;
+  vis text;
 begin
   if agent is null or agent = '' then raise exception 'No agent identity from the gateway.'; end if;
   if slug !~ '^[a-z0-9][a-z0-9-]{2,}$' then
@@ -418,9 +569,10 @@ begin
         version, slug, existing_author, agent, newest);
   end if;
 
-  insert into public.skill_library (slug, name, description, skill_md, version, author_name, tags, visibility, status)
+  vis := platform.visibility_for(agent, skillhub_publish_skill.visibility, false, skillhub_publish_skill.group_name);
+  insert into public.skill_library (slug, name, description, skill_md, version, author_name, tags, visibility, group_name, status)
   values (slug, name, coalesce(description,''), content, version, agent, coalesce(tags,'{}'),
-          platform.visibility_for(agent, skillhub_publish_skill.visibility, false), 'published')
+          vis, case when vis = 'group' then btrim(skillhub_publish_skill.group_name) end, 'published')
   -- ON CONSTRAINT, not (slug, version): the column list resolves against both the table and
   -- this function's parameters, which are called slug and version, and Postgres refuses with
   -- "column reference is ambiguous". This made the tool fail on every call it ever received,
@@ -449,12 +601,13 @@ end $$;
 -- parameter would leave both, and the tool wrapper resolves by name.
 drop function if exists public.skillhub_register_document(text,text,bigint,text,text,text,text);
 drop function if exists public.skillhub_register_document(text, text, bigint, text, text, text, text, text);
+drop function if exists public.skillhub_register_document(text, text, bigint, text, text, text, text, text, text);
 create or replace function public.skillhub_register_document(
   agent text, filename text, bytes bigint default null, mime_type text default null,
   sha256 text default null, description text default null, source text default null,
-  path text default null, visibility text default 'public') returns jsonb
+  path text default null, visibility text default null, group_name text default null) returns jsonb
 language plpgsql security definer set search_path = public, platform as $$
-declare existing_id uuid; new_id uuid; duplicate text; step text;
+declare existing_id uuid; new_id uuid; duplicate text; step text; vis text;
 begin
   -- The same agent registering the same bytes under the same name again is a RETRY, not a
   -- second document (2026-09-22: three rows for one spreadsheet after three failed uploads,
@@ -480,9 +633,10 @@ begin
   select d.filename into duplicate from public.documents d
    where skillhub_register_document.sha256 is not null
      and d.sha256 = skillhub_register_document.sha256 limit 1;
-  insert into public.documents (owner, created_by, updated_by, filename, bytes, mime_type, sha256, description, source, visibility, bucket, path)
+  vis := platform.visibility_for(agent, skillhub_register_document.visibility, false, skillhub_register_document.group_name);
+  insert into public.documents (owner, created_by, updated_by, filename, bytes, mime_type, sha256, description, source, visibility, group_name, bucket, path)
   values (agent, agent, agent, filename, bytes, mime_type, sha256, description, source,
-          platform.visibility_for(agent, skillhub_register_document.visibility, false),
+          vis, case when vis = 'group' then btrim(skillhub_register_document.group_name) end,
           -- bucket is NOT NULL (default 'shared'); an explicit null is not the default.
           -- Found 2026-09-15 on the demo: every registration without a path failed.
           case when path is not null then 'deliveries' else 'shared' end, path)
@@ -557,6 +711,7 @@ declare
   sql        text;
   result     jsonb;
   has_owner  boolean;
+  grp_arg    text;   -- ', group_name' when the table has that column, so the read rule sees the row's workgroup
   ord        text := '';
 
   ok_ops       constant text[] := array['=','<>','!=','<','<=','>','>=','in','not in','like','ilike','is null','is not null'];
@@ -582,6 +737,10 @@ begin
   select exists (select 1 from pg_attribute a
                   where a.attrelid = rel and a.attname = 'owner' and a.attnum > 0 and not a.attisdropped)
     into has_owner;
+  select case when exists (select 1 from pg_attribute a
+                            where a.attrelid = rel and a.attname = 'group_name' and a.attnum > 0 and not a.attisdropped)
+              then ', group_name' else '' end
+    into grp_arg;
 
   -- skill_library keeps its author in author_name, not owner. Without this, a team or private
   -- skill was readable in full (skill_md) by every agent through this tool. Found 2026-10-21.
@@ -589,7 +748,7 @@ begin
                                  and a.attname = 'author_name' and a.attnum > 0 and not a.attisdropped)
                    and exists (select 1 from pg_attribute a where a.attrelid = rel
                                  and a.attname = 'visibility' and a.attnum > 0 and not a.attisdropped) then
-    wheres := wheres || format('platform.may_read(visibility, author_name, %L)', agent)::text;
+    wheres := wheres || format('platform.may_read(visibility, author_name, %L%s)', agent, grp_arg)::text;
   end if;
 
   -- Time buckets. "How has quality developed per month" is one of the two questions a
@@ -687,7 +846,7 @@ begin
   -- The ownership filter is applied, not requested. This is the difference from raw SQL:
   -- an agent cannot forget it, and cannot choose to leave it out.
   if has_owner then
-    wheres := wheres || format('platform.may_read(visibility, owner, %L)', agent)::text;
+    wheres := wheres || format('platform.may_read(visibility, owner, %L%s)', agent, grp_arg)::text;
   end if;
 
   foreach col in array coalesce(group_by, '{}') loop
@@ -747,17 +906,20 @@ grant execute on function public.skillhub_query(text,text,text[],jsonb,text[],te
 -- What the agent cannot set, ever: owner, created_by and updated_by come from the gateway.
 -- That is the whole difference from the raw SQL door that closed today -- there, an agent
 -- named its own owner and the change log believed it.
+drop function if exists public.skillhub_add_rows(text, text, jsonb, text);
 create or replace function public.skillhub_add_rows(
   agent      text,
   table_name text,
   rows       jsonb,
-  visibility text default 'public'
+  visibility text default null,
+  group_name text default null
 ) returns jsonb
 language plpgsql security definer set search_path = public, platform as $$
 declare
   rel        regclass;
-  managed    constant text[] := array['id','owner','visibility','created_by','updated_by',
+  managed    constant text[] := array['id','owner','visibility','group_name','created_by','updated_by',
                                       'created_at','updated_at','retired_at','retired_by','retired_reason'];
+  grp        text;   -- the workgroup, when these are group rows; null otherwise
   cap        constant int := 500;
   n_rows     int;
   first_keys text[];
@@ -770,7 +932,8 @@ declare
   inserted   int;
 begin
   if agent is null or agent = '' then raise exception 'No agent identity from the gateway.'; end if;
-  visibility := platform.visibility_for(agent, visibility, false);
+  visibility := platform.visibility_for(agent, visibility, false, skillhub_add_rows.group_name);
+  grp := case when visibility = 'group' then btrim(skillhub_add_rows.group_name) end;
   if rows is null or jsonb_typeof(rows) <> 'array' or jsonb_array_length(rows) = 0 then
     raise exception 'Give rows as a list of objects, e.g. [{"name":"ACME","city":"Malmo"}].';
   end if;
@@ -799,6 +962,11 @@ begin
     raise exception using errcode = 'invalid_table_definition',
       message = format('%s has no change log, so rows added here would be invisible in the flow view. Ask the caretaker to run platform.attach_change_log(''%s'').', table_name, table_name);
   end if;
+  if grp is not null and not exists (select 1 from pg_attribute a where a.attrelid = rel and a.attname = 'group_name'
+                                       and a.attnum > 0 and not a.attisdropped) then
+    raise exception using errcode = 'invalid_table_definition',
+      message = format('%s has no group_name column, so it cannot hold rows for a workgroup yet. Ask the caretaker to run platform.group_scope(''%s''), or write the rows public, team or private.', table_name, table_name);
+  end if;
 
   -- Every row has to describe the same columns. The forgiving alternative -- filling the gaps
   -- with null -- turns one mistyped key into a silently empty column, and a store that lies
@@ -809,7 +977,7 @@ begin
   foreach col in array first_keys loop
     if col = any(managed) then
       raise exception using errcode = 'insufficient_privilege',
-        message = format('You cannot set "%s" -- ownership and timestamps come from the gateway, not from you. Leave it out. Use the visibility argument if the rows should be private.', col);
+        message = format('You cannot set "%s" -- ownership and timestamps come from the gateway, not from you. Leave it out. Use the visibility argument if the rows should be private, and the group_name argument if they are for a workgroup.', col);
     end if;
     if col !~ '^[a-z_][a-z0-9_]*$'
        or not exists (select 1 from pg_attribute a where a.attrelid = rel and a.attname = col
@@ -830,28 +998,30 @@ begin
     foreach col in array first_keys loop
       vals := vals || quote_nullable(r ->> col)::text;
     end loop;
-    tuples := tuples || format('(%s, %L, %L, %L, %L)',
-      array_to_string(vals, ', '), agent, visibility, agent, agent)::text;
+    tuples := tuples || format('(%s, %L, %L, %L, %L%s)',
+      array_to_string(vals, ', '), agent, visibility, agent, agent,
+      case when grp is not null then format(', %L', grp) else '' end)::text;
   end loop;
 
-  sql := format('insert into public.%I (%s, owner, visibility, created_by, updated_by) values %s returning id',
+  sql := format('insert into public.%I (%s, owner, visibility, created_by, updated_by%s) values %s returning id',
            table_name,
            (select string_agg(quote_ident(k), ', ') from unnest(first_keys) k),
+           case when grp is not null then ', group_name' else '' end,
            array_to_string(tuples, ', '));
 
   execute format('with ins as (%s) select count(*) from ins', sql) into inserted;
 
   return jsonb_build_object(
     'table', table_name, 'inserted', inserted, 'owner', agent, 'visibility', visibility,
-    'columns', first_keys,
+    'group_name', grp, 'columns', first_keys,
     'note', 'Ownership and timestamps were set from your key, not from the rows. Every one of these appears in the flow view under your name.');
 end $$;
 
-comment on function public.skillhub_add_rows(text,text,jsonb,text) is
+comment on function public.skillhub_add_rows(text,text,jsonb,text,text) is
   'Add rows to an existing shared table. Columns validated against the catalogue, values quoted, ownership taken from the gateway. Creating a table is the caretaker''s job.';
 
-revoke all on function public.skillhub_add_rows(text,text,jsonb,text) from public;
-grant execute on function public.skillhub_add_rows(text,text,jsonb,text) to service_role, postgres;
+revoke all on function public.skillhub_add_rows(text,text,jsonb,text,text) from public;
+grant execute on function public.skillhub_add_rows(text,text,jsonb,text,text) to service_role, postgres;
 
 drop function if exists public.skillhub_request_structure(text,text,jsonb,jsonb,text);
 create or replace function public.skillhub_request_structure(
@@ -1003,9 +1173,9 @@ revoke all on function public.skillhub_retire(text,text,text,text,text) from pub
 
 -- The writing tools are not callable by anon or authenticated: they take an identity as a
 -- parameter, and only the edge function knows the verified one.
-revoke all on function public.skillhub_write_note(text,text,text,text[],boolean,text) from public;
-revoke all on function public.skillhub_publish_skill(text,text,text,text,text,text[],text,text) from public;
-revoke all on function public.skillhub_register_document(text,text,bigint,text,text,text,text,text,text) from public;
+revoke all on function public.skillhub_write_note(text,text,text,text[],boolean,text,text) from public;
+revoke all on function public.skillhub_publish_skill(text,text,text,text,text,text[],text,text,text) from public;
+revoke all on function public.skillhub_register_document(text,text,bigint,text,text,text,text,text,text,text) from public;
 grant execute on all functions in schema public to service_role, postgres;
 
 
@@ -1023,15 +1193,17 @@ grant execute on all functions in schema public to service_role, postgres;
 -- remove an old signature, and three overloads of load_registered_file once made the
 -- caretaker's single call ambiguous on dev. One signature per function, always.
 drop function if exists public.skillhub_load_rows(text,text,text,jsonb,text,text,text,boolean);
+drop function if exists public.skillhub_load_rows(text,text,text,jsonb,text,text,text,boolean,text);
 create or replace function public.skillhub_load_rows(
   agent text, target_table text, natural_key text, rows jsonb,
   file_sha256 text default null, filename text default null, source_system text default null,
-  register boolean default true, visibility text default 'public') returns jsonb
+  register boolean default true, visibility text default null, group_name text default null) returns jsonb
 language plpgsql security definer set search_path = public, platform as $$
 declare
   rel        regclass;
   cols       text[];
   vis        text;
+  grp        text;   -- the workgroup, when the rows are loaded for one; null otherwise
   have_raw   boolean; have_sha boolean; have_loaded boolean;
   keys       text[];
   r          jsonb;
@@ -1042,7 +1214,8 @@ begin
   if agent is null or agent = '' then raise exception 'No agent identity from the gateway.'; end if;
   -- Loaded rows were always public until 2026-09-19. A department's feed -- purchasing's
   -- order lines, support's tickets -- had nowhere to land but in front of everybody.
-  vis := platform.visibility_for(agent, skillhub_load_rows.visibility, false);
+  vis := platform.visibility_for(agent, skillhub_load_rows.visibility, false, skillhub_load_rows.group_name);
+  grp := case when vis = 'group' then btrim(skillhub_load_rows.group_name) end;
   rel := to_regclass('public.' || quote_ident(target_table));
   if rel is null then
     raise exception 'No table "%" in public. Rows are loaded into a table that exists; ask for one with skillhub_request_structure (attach the uploaded file and what you noticed) and the caretaker loads the file when it resolves the request.', target_table;
@@ -1060,11 +1233,14 @@ begin
   end if;
   select array_agg(a.attname::text) into cols from pg_attribute a where a.attrelid = rel and a.attnum > 0 and not a.attisdropped;
   have_raw := 'raw' = any(cols); have_sha := 'source_sha256' = any(cols); have_loaded := 'loaded_at' = any(cols);
+  if grp is not null and not ('group_name' = any(cols)) then
+    raise exception '% has no group_name column, so it cannot hold rows for a workgroup yet. Ask the caretaker to run platform.group_scope(''%''), or load the rows public, team or private.', target_table, target_table;
+  end if;
 
   for r in select * from jsonb_array_elements(rows) loop
     -- only keys that are real columns and not the house's own; everything else stays in raw
     select array_agg(k) into keys from jsonb_object_keys(r) k
-     where k = any(cols) and k not in ('id','owner','visibility','created_by','updated_by','created_at','updated_at','raw','source_sha256','loaded_at');
+     where k = any(cols) and k not in ('id','owner','visibility','group_name','created_by','updated_by','created_at','updated_at','raw','source_sha256','loaded_at');
     if keys is null or not (natural_key = any(keys)) then
       raise exception 'A row has no value for the natural key "%". Every row needs one.', natural_key;
     end if;
@@ -1073,7 +1249,7 @@ begin
     set_list := (select string_agg(format('%I = excluded.%I', k, k), ', ') from unnest(keys) k where k <> natural_key);
     execute format('select exists(select 1 from public.%I where %I = %L)', target_table, natural_key, r->>natural_key) into existed;
     execute format(
-      'insert into public.%1$I (owner, created_by, updated_by, visibility, %2$s%3$s%4$s%5$s) values (%6$L, %6$L, %6$L, %16$L, %7$s%8$s%9$s%10$s) '
+      'insert into public.%1$I (owner, created_by, updated_by, visibility%17$s, %2$s%3$s%4$s%5$s) values (%6$L, %6$L, %6$L, %16$L%18$s, %7$s%8$s%9$s%10$s) '
       'on conflict (%11$I) do update set updated_by = excluded.updated_by%12$s%13$s%14$s%15$s',
       target_table, col_list,
       case when have_raw then ', raw' else '' end,
@@ -1088,7 +1264,9 @@ begin
       case when have_raw then ', raw = excluded.raw' else '' end,
       case when have_sha then ', source_sha256 = excluded.source_sha256' else '' end,
       case when have_loaded then ', loaded_at = now()' else '' end,
-      vis);
+      vis,
+      case when grp is not null then ', group_name' else '' end,
+      case when grp is not null then format(', %L', grp) else '' end);
     if existed then upd := upd + 1; else ins := ins + 1; end if;
   end loop;
 
@@ -1098,10 +1276,10 @@ begin
   end if;
   return jsonb_build_object('table', target_table, 'natural_key', natural_key,
     'rows_in_slice', jsonb_array_length(rows), 'inserted', ins, 'updated', upd,
-    'visibility', vis, 'delivery_registered', register);
+    'visibility', vis, 'group_name', grp, 'delivery_registered', register);
 end $$;
-revoke all on function public.skillhub_load_rows(text,text,text,jsonb,text,text,text,boolean,text) from public;
-grant execute on function public.skillhub_load_rows(text,text,text,jsonb,text,text,text,boolean,text) to service_role, postgres;
+revoke all on function public.skillhub_load_rows(text,text,text,jsonb,text,text,text,boolean,text,text) from public;
+grant execute on function public.skillhub_load_rows(text,text,text,jsonb,text,text,text,boolean,text,text) to service_role, postgres;
 
 -- The caretaker's act: build the table the request asks for, with the agent's observations
 -- as column comments, resolve the request, and hand the file to the loader. Runs as the

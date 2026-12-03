@@ -1334,7 +1334,10 @@ anywhere.
 
 **An old report is its own finding.** When the indexer has not finished a run for twenty
 minutes, health says that first -- how old the report is, and that it shows nothing about
-the endpoint today -- before whatever the report contains. Measured in a throwaway stack
+the endpoint today -- before whatever the report contains. And the first advice beside it is
+one a caretaker with SQL and no shell can follow: start a pass (`select
+public.index_run_continue(100);`) and look again in a minute. The diagnosis that needs the
+host's shell is a second check, marked as somebody else's to run. Measured in a throwaway stack
 with a slow endpoint and 1,892 chunks waiting: the old code was ended at 60 seconds with
 nothing saved, every time; the new code finished in three calls of 45, 45 and 39 seconds with
 nobody calling it but itself.

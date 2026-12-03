@@ -199,7 +199,15 @@ begin
                        e.last_run::timestamp(0),
                        to_char(now() - e.last_run, 'FMHH24"h" FMMI"m"'),
                        case when e.status = 'error' then left(coalesce(e.last_error,'an error without a message'), 160) else 'no error' end),
-      'run', 'select start_time, status, left(return_message,80) from cron.job_run_details d join cron.job j using (jobid) where j.jobname=''embed'' order by start_time desc limit 5;   -- starting? Then: docker logs --since 30m <prefix>-edge-functions 2>&1 | grep -E ''wall clock duration reached|cancelled''   -- finishing? And: sh utils/check-embedder.sh <EMBEDDING_URL> <EMBEDDING_MODEL>   -- from the machine that hosts the store');
+      'run', 'select public.index_run_continue(100);   -- then, a minute later: select public.embedder_status();',
+      'changes', 'Starts one indexing pass now instead of at the next five-minute tick, and that pass asks for the next while objects are waiting. Nothing but the index is written; it is safe to repeat. If a minute later the last run is still the old one, the indexer is not finishing and this is not something SQL fixes: see the check below.');
+    -- The first thing here used to be the diagnosis, and two of its three steps need a shell
+    -- on the host. The reader is usually a caretaker with SQL and nothing else, and advice
+    -- it cannot follow is how a healthy embedder nearly got restarted. So what it CAN do
+    -- comes first, above, and the rest is marked as somebody else's to run.
+    cks := cks || jsonb_build_object('check','indexer, why it stopped','state','attention',
+      'detail', 'Only if starting a pass by hand did not help. The first line is SQL and says whether the schedule is calling the indexer at all. The other two need a shell on the machine that hosts the store: hand them to whoever has one, and do not restart the embedding service on the strength of an old report.',
+      'run', 'select start_time, status, left(return_message,80) from cron.job_run_details d join cron.job j using (jobid) where j.jobname=''embed'' order by start_time desc limit 5;   -- on the host: docker logs --since 30m <prefix>-edge-functions 2>&1 | grep -E ''wall clock duration reached|cancelled''   -- and: sh utils/check-embedder.sh <EMBEDDING_URL> <EMBEDDING_MODEL>');
   elsif e.status = 'error' and e.last_error like '%Vectors from different models are never mixed%' then
     -- The model was changed before the index was emptied. This is the ordinary way a model
     -- change goes wrong, and the endpoint is fine: pointing the caretaker at check-embedder

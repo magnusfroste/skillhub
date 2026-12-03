@@ -237,6 +237,8 @@ q "select public.embedder_save(jsonb_build_object('status','error','last_run', n
 q "update platform.seed_runs set at = at - interval '2 hours'" >/dev/null
 check "a report fifty minutes old is called old, and not blamed on the endpoint" \
   "select (c->>'state') || ':' || (c->>'detail' like '%has not finished a run since%')::text || ':' || (c->>'detail' like '%does not show that the embedding endpoint is down%')::text from jsonb_array_elements(platform.health()->'checks') c where c->>'check'='meaning search'" "broken:true:true"
+check "and the first advice is something a caretaker with SQL alone can do" \
+  "select (select count(*) from jsonb_array_elements(platform.health()->'decide') d where d->>'about'='meaning search' and d->>'call' like 'select public.index_run_continue(100);%' and d->>'changes' like '%safe to repeat%')::text || ':' || (select count(*) from jsonb_array_elements(platform.health()->'checks') c where c->>'check'='indexer, why it stopped' and c->>'detail' like '%do not restart the embedding service%')::text" "1:1"
 q "update platform.seed_runs set at = at + interval '2 hours'" >/dev/null
 check "but not in the minutes after a boot, when the last run is old for a good reason" \
   "select (c->>'detail' like '%has not finished a run since%')::text from jsonb_array_elements(platform.health()->'checks') c where c->>'check'='meaning search'" "false"

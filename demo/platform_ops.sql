@@ -187,6 +187,19 @@ begin
       'detail','Off: EMBEDDING_URL is not set. Keyword search is unaffected; nothing is found by meaning, so a question that does not share words with the answer returns nothing.',
       'run','Set EMBEDDING_URL, EMBEDDING_KEY and EMBEDDING_MODEL, then: select platform.reindex(''turning meaning search on'');',
       'changes','Empties the vector index and rebuilds it from the content. Nothing else is touched, and nothing is lost -- but do it once, deliberately, not as a step in a list.');
+  elsif e.last_run < now() - interval '20 minutes' and coalesce(last_boot, '-infinity') < now() - interval '20 minutes' then
+    -- The row holds the LAST run to finish, and for a while that was read as the present.
+    -- On 2026-12-03 an embedder had been back up for half an hour while this check still
+    -- said "connection refused": every run since had been ended by the runtime before it
+    -- could write anything, so the newest thing on record was the last failure. A caretaker
+    -- read it as "the embedder is down" and offered to restart a healthy service. An old
+    -- report is its own finding, and it comes before whatever the report says.
+    cks := cks || jsonb_build_object('check','meaning search','state','broken',
+      'detail', format('The indexer has not finished a run since %s, %s ago; it should finish one every five minutes. What it reported then (%s) is that old and says nothing about now -- in particular it does not show that the embedding endpoint is down today. Runs are either not starting or not finishing.',
+                       e.last_run::timestamp(0),
+                       to_char(now() - e.last_run, 'FMHH24"h" FMMI"m"'),
+                       case when e.status = 'error' then left(coalesce(e.last_error,'an error without a message'), 160) else 'no error' end),
+      'run', 'select start_time, status, left(return_message,80) from cron.job_run_details d join cron.job j using (jobid) where j.jobname=''embed'' order by start_time desc limit 5;   -- starting? Then: docker logs --since 30m <prefix>-edge-functions 2>&1 | grep -E ''wall clock duration reached|cancelled''   -- finishing? And: sh utils/check-embedder.sh <EMBEDDING_URL> <EMBEDDING_MODEL>   -- from the machine that hosts the store');
   elsif e.status = 'error' and e.last_error like '%Vectors from different models are never mixed%' then
     -- The model was changed before the index was emptied. This is the ordinary way a model
     -- change goes wrong, and the endpoint is fine: pointing the caretaker at check-embedder
@@ -200,7 +213,7 @@ begin
       'changes', 'Empties the vector index and rebuilds it for the model now configured. Nothing but the index is touched and nothing is lost: every vector is derived from content that stays. Meaning search is empty until it finishes -- which it already is.');
   elsif e.status = 'error' then
     cks := cks || jsonb_build_object('check','meaning search','state','broken',
-      'detail', format('The indexer''s last run failed: %s', left(coalesce(e.last_error,'(no message)'), 300)),
+      'detail', format('The indexer''s last run, at %s, failed: %s', e.last_run::timestamp(0), left(coalesce(e.last_error,'(no message)'), 300)),
       'run','sh utils/check-embedder.sh <EMBEDDING_URL> <EMBEDDING_MODEL>   -- from the machine that hosts the store');
   elsif coalesce(e.last_truncated,0) > 0 then
     cks := cks || jsonb_build_object('check','meaning search','state','attention',

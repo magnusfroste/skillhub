@@ -261,10 +261,14 @@ create table if not exists platform.embedder (
 --
 -- A row lock on the embedder row, not a session advisory lock: the indexer reaches the
 -- database through PostgREST on a pooled connection, so nothing session-scoped survives from
--- one call to the next. Ten minutes is the stale bound -- a pass is capped at four minutes of
--- budget, and a crashed runtime must not hold the index forever.
+-- one call to the next. Three minutes is the stale bound, and a crashed runtime must not hold
+-- the index forever. It was ten while a pass could ask for four minutes; since 2026-12-03 a
+-- pass is capped at 45 seconds, under the sixty the runtime allows a worker, so a claim
+-- older than three minutes belongs to a worker that no longer exists. Ten meant that a pass
+-- ended by the runtime also cost the next scheduled run, which found the claim five minutes
+-- old and stepped aside for nobody.
 alter table platform.embedder add column if not exists running_since timestamptz;
-comment on column platform.embedder.running_since is 'Set while an indexing pass runs, cleared when it ends. A second pass that finds it set within ten minutes stops without embedding anything.';
+comment on column platform.embedder.running_since is 'Set while an indexing pass runs, cleared when it ends. A second pass that finds it set within three minutes stops without embedding anything.';
 
 create or replace function public.index_run_begin() returns boolean
 language plpgsql security definer set search_path = public, platform as $$
@@ -272,17 +276,38 @@ declare got boolean := false;
 begin
   insert into platform.embedder (id) values (1) on conflict (id) do nothing;
   update platform.embedder set running_since = now()
-   where id = 1 and (running_since is null or running_since < now() - interval '10 minutes')
+   where id = 1 and (running_since is null or running_since < now() - interval '3 minutes')
   returning true into got;
   return coalesce(got, false);
 end $$;
-comment on function public.index_run_begin() is 'Claims the index for one pass. False means another pass started less than ten minutes ago and is presumably still running: do nothing and say so.';
+comment on function public.index_run_begin() is 'Claims the index for one pass. False means another pass started less than three minutes ago and is presumably still running: do nothing and say so.';
 
 create or replace function public.index_run_end() returns void
 language sql security definer set search_path = public, platform as $$
   update platform.embedder set running_since = null where id = 1;
 $$;
 comment on function public.index_run_end() is 'Releases the index after a pass, whatever the pass did.';
+
+-- A pass that ran out of time with work left asks for the next one, here. The indexer may
+-- work for 45 seconds a call -- the runtime ends a worker at sixty, see the note at the top
+-- of volumes/functions/embed/index.ts -- so a long queue is a chain of short calls: each
+-- saves what it embedded, releases the index, and calls this. pg_net sends the request
+-- after this statement commits, from its own worker, so it outlives the function that asked.
+-- The chain ends by itself: the indexer only asks when it saved something, and a call that
+-- finds nothing waiting does not ask at all. If pg_net is missing this does nothing and the
+-- five-minute cron continues instead, slower.
+create or replace function public.index_run_continue(p_batch int default 100) returns void
+language plpgsql security definer set search_path = public, platform as $$
+begin
+  perform net.http_post(
+    url := format('http://functions:9000/embed?batch=%s&budget=45', least(greatest(coalesce(p_batch, 100), 1), 100)),
+    headers := '{"Content-Type":"application/json"}'::jsonb,
+    timeout_milliseconds := 60000);
+exception when others then null;
+end $$;
+comment on function public.index_run_continue(int) is 'Asks for one more indexing pass at once, over pg_net. Called by the indexer when its time ran out with objects still waiting.';
+revoke execute on function public.index_run_continue(int) from public, anon, authenticated;
+grant execute on function public.index_run_continue(int) to service_role;
 
 
 alter table platform.embedder add column if not exists last_truncated int;
@@ -441,7 +466,7 @@ grant execute on function public.embed_prune() to service_role, postgres;
 -- Doing it by hand is two statements in the right order plus a call, and the order is the
 -- part people get wrong -- including here, on 2026-09-16, which is why this exists.
 create or replace function platform.reindex(reason text, by_agent text default 'service_role',
-  indexer_url text default 'http://functions:9000/embed?batch=100&budget=120&probe=1') returns text
+  indexer_url text default 'http://functions:9000/embed?batch=100&budget=45&probe=1') returns text
 language plpgsql security definer set search_path = platform, public as $$
 declare
   n bigint; old_model text; old_dim int; note text := '';
@@ -469,11 +494,12 @@ begin
                  case when n = 0 then '' else format(' -- model %s at dimension %s', old_model, old_dim) end));
 
   -- Fire the indexer. It probes the endpoint again, sets the column to whatever dimension
-  -- the model returns, and keeps taking batches until its budget is spent -- so a big
-  -- store comes back in minutes rather than one batch per five-minute cron tick.
+  -- the model returns, and keeps taking batches until its budget is spent; then it asks for
+  -- the next call itself (index_run_continue) -- so a big store comes back in minutes
+  -- rather than one batch per five-minute cron tick.
   begin
     perform net.http_post(url := indexer_url,
-      headers := '{"Content-Type":"application/json"}'::jsonb, timeout_milliseconds := 180000);
+      headers := '{"Content-Type":"application/json"}'::jsonb, timeout_milliseconds := 60000);
   exception when others then
     note := note || format(' The indexer could not be called (%s); the five-minute cron will rebuild instead.', sqlerrm);
   end;
@@ -518,9 +544,9 @@ end $$;
 
 select cron.schedule('embed', '*/5 * * * *', $job$
   select net.http_post(
-    url := 'http://functions:9000/embed?batch=100&budget=120',
+    url := 'http://functions:9000/embed?batch=100&budget=45',
     headers := '{"Content-Type":"application/json"}'::jsonb,
-    timeout_milliseconds := 120000);
+    timeout_milliseconds := 60000);
 $job$);
 
 comment on extension pg_cron is 'In-database scheduling. The "embed" job keeps the vector index in step with the content every five minutes.';

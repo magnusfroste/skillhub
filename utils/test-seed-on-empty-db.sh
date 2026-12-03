@@ -217,10 +217,33 @@ check "the first pass claims the index, the second is refused" \
   "select public.index_run_begin()::text || ':' || public.index_run_begin()::text" "true:false"
 check "and after it ends, the next one is admitted" \
   "select (select public.index_run_end()) is null, public.index_run_begin()" "t|t"
-q "update platform.embedder set running_since = now() - interval '11 minutes'" >/dev/null
-check "a pass that died holding the lock is overridden after ten minutes" \
+q "update platform.embedder set running_since = now() - interval '2 minutes'" >/dev/null
+check "a pass that started two minutes ago still holds the index" \
+  "select public.index_run_begin()::text" "false"
+q "update platform.embedder set running_since = now() - interval '4 minutes'" >/dev/null
+check "a pass that died holding the lock is overridden after three minutes" \
   "select public.index_run_begin()::text" "true"
 q "select public.index_run_end()" >/dev/null
+# 2026-12-03: a queue too long for one worker's minute. The indexer now works 45 seconds a
+# call and asks for the next one here; and a status nobody has written for twenty minutes is
+# reported as old, not repeated as if it were news.
+check "the indexer can ask for the next pass, and only the service role may" \
+  "select (select count(*) from (select public.index_run_continue(8)) z), has_function_privilege('service_role','public.index_run_continue(int)','execute'), has_function_privilege('anon','public.index_run_continue(int)','execute'), has_function_privilege('authenticated','public.index_run_continue(int)','execute')" "1|t|f|f"
+check "the scheduled pass asks for less than the runtime's minute" \
+  "select (command like '%budget=45%')::text || ':' || (command like '%timeout_milliseconds := 60000%')::text from cron.job where jobname='embed'" "true:true"
+# The embedder row and the boot time are put back afterwards: later checks read both.
+q "create table public._embedder_before as select * from platform.embedder" >/dev/null
+q "select public.embedder_save(jsonb_build_object('status','error','last_run', now() - interval '50 minutes','last_error','tcp connect error: Connection refused'))" >/dev/null
+q "update platform.seed_runs set at = at - interval '2 hours'" >/dev/null
+check "a report fifty minutes old is called old, and not blamed on the endpoint" \
+  "select (c->>'state') || ':' || (c->>'detail' like '%has not finished a run since%')::text || ':' || (c->>'detail' like '%does not show that the embedding endpoint is down%')::text from jsonb_array_elements(platform.health()->'checks') c where c->>'check'='meaning search'" "broken:true:true"
+q "update platform.seed_runs set at = at + interval '2 hours'" >/dev/null
+check "but not in the minutes after a boot, when the last run is old for a good reason" \
+  "select (c->>'detail' like '%has not finished a run since%')::text from jsonb_array_elements(platform.health()->'checks') c where c->>'check'='meaning search'" "false"
+q "select public.embedder_save(jsonb_build_object('status','error','last_run', now(),'last_error','tcp connect error: Connection refused'))" >/dev/null
+check "a failure from this minute is still reported as the failure it is" \
+  "select (c->>'detail' like 'The indexer''s last run, at %failed: tcp connect error%')::text from jsonb_array_elements(platform.health()->'checks') c where c->>'check'='meaning search'" "true"
+q "delete from platform.embedder; insert into platform.embedder select * from public._embedder_before; drop table public._embedder_before" >/dev/null
 # Written and read in separate statements: a read in the same SELECT as the write sees the
 # statement's opening snapshot and returns nothing -- the trap that has bitten four tests here.
 DIM="(select atttypmod from pg_attribute where attrelid='platform.embeddings'::regclass and attname='vector')"

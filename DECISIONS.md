@@ -1295,6 +1295,57 @@ run the seed against a copy of it, not only against an empty one.
 
 ---
 
+## 39. A queue too long for a minute, and a report read as the present
+
+An embedder was down for a day. It came back, another application embedded against it at
+once, and the store went on saying *connection refused* -- for half an hour, until someone
+ran the indexer by hand three objects at a time. A caretaker read the store's own health and
+offered to restart the embedder, which was the one part that worked.
+
+Three things had been true for months and harmless while the queue was short. The runtime
+ends a worker after sixty seconds, without ceremony. The cron asked the indexer for a budget
+of 120. And a pass took up to a hundred objects, embedded every chunk of all of them, and
+only then saved the first. After a day's outage the queue held long documents -- some eighty
+chunks each -- and a hundred of those do not embed in a minute. So every pass was ended
+before its first save: nothing written, the lock left to expire, and the next pass starting
+at the head of the same list. It could not get out by itself. And `platform.embedder` holds
+the last run to FINISH, so the newest thing on record was the last failure before the
+endpoint returned, and health repeated it as if it were news.
+
+**The indexer now fits inside the runtime, and saves as it goes.** A call works 45 seconds
+whatever it is asked for, embeds a bundle of chunks at a time, and saves each object as soon
+as it is whole -- shortest first, so one very long document takes the time left over instead
+of the time everything else needed. No request to the embedder may outlast the worker: a
+fetch has no time limit of its own, and one that is never answered used to hold the worker
+until it was ended. An endpoint that does not answer is reported as that, not asked again
+one input at a time.
+
+**A long queue is a chain of short calls.** A call that runs out with work left releases the
+index and asks the database for the next one (`public.index_run_continue`, over pg_net), so
+a rebuild still comes back in minutes rather than 45 seconds every five. Only a call that
+saved something may ask: a queue that is not moving is the cron's to retry, not a loop's.
+The stale bound on the lock went from ten minutes to three, since no pass can be alive that
+long any more.
+
+**An object that cannot fit is said out loud.** If one object has nearly a whole call to
+itself and still is not done, it will not be done next time either. That is an error with
+the object's name and what to change, instead of a queue that never empties with no error
+anywhere.
+
+**An old report is its own finding.** When the indexer has not finished a run for twenty
+minutes, health says that first -- how old the report is, and that it shows nothing about
+the endpoint today -- before whatever the report contains. Measured in a throwaway stack
+with a slow endpoint and 1,892 chunks waiting: the old code was ended at 60 seconds with
+nothing saved, every time; the new code finished in three calls of 45, 45 and 39 seconds with
+nobody calling it but itself.
+
+What this does not change: a store already stuck this way stays stuck until this is
+deployed. Until then the way out is the one used that evening -- release the lock
+(`select public.index_run_end();`) and call the indexer with a small batch until it answers
+*Nothing was waiting*.
+
+---
+
 ## What this does not do yet
 
 Named, measured where possible, and deliberately not built:

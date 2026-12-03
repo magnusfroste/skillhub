@@ -55,6 +55,29 @@ const EMBEDDING_TRUNCATE_TOKENS = Number(Deno.env.get("EMBEDDING_TRUNCATE_TOKENS
 const CHARS_PER_TOKEN = 3.0;
 const PROBE_TTL_MS = 24 * 3600 * 1000;
 
+// How long one call may work, and when it must have stopped talking to the embedder.
+//
+// The runtime ends a worker after sixty seconds (workerTimeoutMs in ../main/index.ts) and it
+// ends it without ceremony: no status written, no lock released, nothing saved that was not
+// saved already. Until 2026-12-03 the cron asked for a budget of 120 seconds, a pass took a
+// hundred objects and saved none of them until all were embedded, and that was invisible
+// for as long as the queue was short. Then an embedder was down for a day, the queue filled
+// with long documents, and no pass could finish inside the minute: every one was ended
+// before its first save, the store kept showing the "connection refused" of the last run
+// that had been allowed to finish, and the embedder -- back up for half an hour by then --
+// got the blame. So the budget is capped UNDER the worker's limit, work is saved as it is
+// done, and no request to the embedder may outlast the hard stop.
+const BUDGET_CAP_S = 45;
+const HARD_STOP_MS = 52 * 1000;
+const REQUEST_MAX_MS = 30 * 1000;
+/** The endpoint took the request and did not answer in time. Not a refusal: asking again
+ *  one input at a time would be eight more waits on something that is not answering. */
+class EmbedTimeout extends Error {}
+// Chunks embedded and saved together. Small enough that a pass ended early has lost little,
+// large enough that a hundred one-chunk notes are a handful of requests and not a hundred.
+const BUNDLE_CHUNKS = EMBEDDING_MAX_INPUTS * 4;
+let hardStop = Number.MAX_SAFE_INTEGER;   // set per call; no embedder request waits beyond it
+
 type Candidate = { source: string; id: string; chunk: number; head: string; text: string; text_hash: string };
 type Settings = {
   url?: string | null; model?: string | null; dimension?: number | null; max_tokens?: number | null;
@@ -96,12 +119,24 @@ let truncateTokens = EMBEDDING_TRUNCATE_TOKENS;
 
 async function embedOnce(texts: string[], truncate = truncateTokens): Promise<number[][]> {
   if (!EMBEDDING_URL) throw new Error("EMBEDDING_URL is not set.");
-  const res = await fetch(EMBEDDING_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", ...(EMBEDDING_KEY ? { Authorization: `Bearer ${EMBEDDING_KEY}` } : {}) },
-    body: JSON.stringify({ model: EMBEDDING_MODEL, input: texts,
-      ...(truncate ? { truncate_prompt_tokens: truncate } : {}) }),
-  });
+  // A fetch has no time limit of its own, and an embedder that accepts the connection and
+  // then says nothing would hold this worker until the runtime ended it.
+  const wait = Math.max(1000, Math.min(REQUEST_MAX_MS, hardStop - Date.now()));
+  let res: Response;
+  try {
+    res = await fetch(EMBEDDING_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(EMBEDDING_KEY ? { Authorization: `Bearer ${EMBEDDING_KEY}` } : {}) },
+      body: JSON.stringify({ model: EMBEDDING_MODEL, input: texts,
+        ...(truncate ? { truncate_prompt_tokens: truncate } : {}) }),
+      signal: AbortSignal.timeout(wait),
+    });
+  } catch (e) {
+    if (e instanceof DOMException && e.name === "TimeoutError") {
+      throw new EmbedTimeout(`The embeddings endpoint did not answer within ${Math.round(wait / 1000)}s (${texts.length} input(s)).`);
+    }
+    throw e;
+  }
   const text = await res.text();
   if (!res.ok) throw new Error(`The embeddings endpoint answered ${res.status}: ${text.slice(0, 300)}`);
   const data = JSON.parse(text);
@@ -169,19 +204,31 @@ let lastTruncated = 0;
 let longestCut = 0;       // characters of the longest input that had to be cut
 let tokenBudget = 0;      // max_tokens, once the probe knows it
 let charsPerToken = CHARS_PER_TOKEN;
-async function embed(texts: string[]): Promise<{ vectors: (number[] | null)[]; errors: Map<number, string>; cut: Set<number> }> {
+async function embed(texts: string[], deadline = Number.MAX_SAFE_INTEGER): Promise<{ vectors: (number[] | null)[]; errors: Map<number, string>; cut: Set<number>; ranOut: boolean }> {
   const vectors: (number[] | null)[] = new Array(texts.length).fill(null);
   const errors = new Map<number, string>();
   const cut = new Set<number>();
+  let ranOut = false;
   lastRequests = 0; lastTruncated = 0; longestCut = 0;
   for (let i = 0; i < texts.length; i += EMBEDDING_MAX_INPUTS) {
+    // Out of time is not an error: what has no vector yet simply stays a candidate.
+    if (Date.now() >= deadline) { ranOut = true; break; }
     const slice = texts.slice(i, i + EMBEDDING_MAX_INPUTS);
     try {
       const vs = await embedOnce(slice); lastRequests++;
       vs.forEach((v, j) => vectors[i + j] = v);
     } catch (_e) {
+      // A slice the endpoint never answered is not asked again one input at a time. Past
+      // the deadline that is simply the end of this call; before it, the inputs are reported
+      // as what they are, and the loop goes on to find out whether the next slice fares better.
+      if (_e instanceof EmbedTimeout) {
+        if (Date.now() >= deadline) { ranOut = true; break; }
+        slice.forEach((_, j) => errors.set(i + j, _e.message));
+        continue;
+      }
       // Something in this slice was refused. Find out which, keep the rest.
       for (let j = 0; j < slice.length; j++) {
+        if (Date.now() >= deadline) { ranOut = true; break; }
         try { vectors[i + j] = (await embedOnce([slice[j]]))[0]; lastRequests++; continue; }
         catch (e2) {
           // Alone and still refused. If it is a length problem, truncation gets it in --
@@ -201,9 +248,10 @@ async function embed(texts: string[]): Promise<{ vectors: (number[] | null)[]; e
           errors.set(i + j, e2 instanceof Error ? e2.message : String(e2));
         }
       }
+      if (ranOut) break;
     }
   }
-  return { vectors, errors, cut };
+  return { vectors, errors, cut, ranOut };
 }
 
 // ---- Finding out what the endpoint is ---------------------------------------------------
@@ -315,11 +363,16 @@ async function ensureDimension(dimension: number): Promise<string | null> {
   return String(await rpc("embed_set_dim", { wanted: dimension }));
 }
 
-/** One pass: take up to `batch` objects that lack a current embedding, embed their chunks,
- *  save each object whole. Returns what it managed. */
-async function onePass(s: Settings, batch: number) {
+/** One pass: take up to `batch` objects that lack a current embedding, embed their chunks
+ *  a bundle at a time and save each object as soon as it is whole. Returns what it managed.
+ *
+ *  Bundle by bundle, because the time can run out in the middle and what was embedded before
+ *  that has to be in the store by then. Shortest objects first, so one very long document
+ *  takes the time that is left over instead of the time everything else needed. */
+async function onePass(s: Settings, batch: number, deadline: number, budgetMs: number) {
+  const none = { objects: 0, saved: 0, chunks: 0, truncated: 0, cutLongest: 0, requests: 0, errors: [] as string[], left: 0 };
   const candidates: Candidate[] = await rpc("embed_candidates", { max_rows: batch, max_chars: s.chunk_chars ?? s.max_chars });
-  if (!candidates.length) return { objects: 0, saved: 0, chunks: 0, truncated: 0, cutLongest: 0, requests: 0, errors: [] as string[] };
+  if (!candidates.length) return none;
 
   // Group chunks by object, in the order the store gave them.
   const objects = new Map<string, Candidate[]>();
@@ -328,33 +381,63 @@ async function onePass(s: Settings, batch: number) {
     if (!objects.has(k)) objects.set(k, []);
     objects.get(k)!.push(c);
   }
-  const { vectors, errors: embedErrors, cut } = await embed(candidates.map((c) => c.text));
+  const list = [...objects.entries()].sort((a, b) => a[1].length - b[1].length);
 
-  let saved = 0, savedChunks = 0;
+  let done = 0, saved = 0, savedChunks = 0, truncated = 0, cutLongest = 0, requests = 0;
   const errors: string[] = [];
-  for (const [k, chunks] of objects) {
-    const idx = chunks.map((c) => candidates.indexOf(c));
-    const bad = idx.filter((i) => !vectors[i]);
-    if (bad.length) {
-      const why = cut.has(bad[0])
-        ? `too long for the model at this chunk size (${candidates[bad[0]].text.length} characters); left unindexed on purpose rather than indexed in part`
-        : embedErrors.get(bad[0]) ?? "no vector";
-      errors.push(`${k}: chunk ${candidates[bad[0]].chunk + 1} of ${chunks.length}: ${why}`);
-      continue;
+  let at = 0;
+  while (at < list.length && Date.now() < deadline) {
+    // As many whole objects as fit a bundle; an object larger than a bundle is one alone.
+    const bundle = [list[at++]];
+    let n = bundle[0][1].length;
+    while (at < list.length && n + list[at][1].length <= BUNDLE_CHUNKS) { n += list[at][1].length; bundle.push(list[at++]); }
+    const flat = bundle.flatMap(([, chunks]) => chunks);
+    const began = Date.now();
+    const { vectors, errors: embedErrors, cut, ranOut } = await embed(flat.map((c) => c.text), deadline);
+    truncated += lastTruncated; requests += lastRequests; cutLongest = Math.max(cutLongest, longestCut);
+
+    let from = 0;
+    for (const [k, chunks] of bundle) {
+      const idx = chunks.map((_, j) => from + j);
+      from += chunks.length;
+      const bad = idx.filter((i) => !vectors[i]);
+      if (bad.length) {
+        const first = bad[0];
+        if (ranOut && !cut.has(first) && !embedErrors.has(first)) {
+          // The time ran out on this object. Normally that is nothing: it stays a candidate
+          // and the next pass takes it. But an object that had nearly the whole budget to
+          // itself and still did not fit will not fit next time either, and a queue that
+          // never empties with no error anywhere is the failure this file was rewritten to
+          // end -- so that one is said out loud.
+          if (bundle.length === 1 && deadline - began >= budgetMs * 0.8) {
+            done++;
+            errors.push(`${k}: ${chunks.length} chunks did not fit in one pass (${idx.length - bad.length} were embedded in ${Math.round((Date.now() - began) / 1000)}s, and a pass may run ${Math.round(budgetMs / 1000)}s). The endpoint is too slow for an object this long: raise EMBEDDING_CHUNK_CHARS so it is cut into fewer pieces, split the object, or give the embedder more to work with.`);
+          }
+          continue;
+        }
+        done++;
+        const why = cut.has(first)
+          ? `too long for the model at this chunk size (${flat[first].text.length} characters); left unindexed on purpose rather than indexed in part`
+          : embedErrors.get(first) ?? "no vector";
+        errors.push(`${k}: chunk ${flat[first].chunk + 1} of ${chunks.length}: ${why}`);
+        continue;
+      }
+      done++;
+      try {
+        await rpc("embed_save_chunks", {
+          p_source: chunks[0].source, p_id: chunks[0].id, p_model: s.model,
+          p_vectors: idx.map((i) => vectors[i]), p_heads: chunks.map((c) => c.head), p_text_hash: chunks[0].text_hash,
+          p_chunk_chars: s.chunk_chars ?? s.max_chars,
+        });
+        saved++; savedChunks += chunks.length;
+      } catch (e) {
+        errors.push(`${k}: ${e instanceof Error ? e.message : String(e)}`);
+      }
     }
-    try {
-      await rpc("embed_save_chunks", {
-        p_source: chunks[0].source, p_id: chunks[0].id, p_model: s.model,
-        p_vectors: idx.map((i) => vectors[i]), p_heads: chunks.map((c) => c.head), p_text_hash: chunks[0].text_hash,
-        p_chunk_chars: s.chunk_chars ?? s.max_chars,
-      });
-      saved++; savedChunks += chunks.length;
-    } catch (e) {
-      errors.push(`${k}: ${e instanceof Error ? e.message : String(e)}`);
-    }
+    if (ranOut) break;
   }
-  return { objects: objects.size, saved, chunks: savedChunks, truncated: lastTruncated,
-           cutLongest: longestCut, requests: lastRequests, errors };
+  return { objects: done, saved, chunks: savedChunks, truncated, cutLongest, requests, errors,
+           left: list.length - done };
 }
 
 Deno.serve(async (req: Request) => {
@@ -364,11 +447,15 @@ Deno.serve(async (req: Request) => {
   // Seconds this call may spend. It keeps taking batches until nothing is waiting or the
   // budget is gone, because the alternative is one batch per cron tick: a store of five
   // thousand objects rebuilt at a hundred objects every five minutes is four hours with
-  // half an index, and a rebuild is exactly what a model change asks for. Bounded, so the
-  // edge runtime and pg_net both get their answer.
-  const budgetMs = Math.min(Math.max(Number(url.searchParams.get("budget") ?? "60"), 1), 240) * 1000;
-  const deadline = Date.now() + budgetMs;
+  // half an index, and a rebuild is exactly what a model change asks for. Bounded by
+  // BUDGET_CAP_S whatever the caller asks for; a call that runs out with work left asks the
+  // database to call again (index_run_continue), so a long queue is a chain of short calls
+  // rather than one long one the runtime would end.
+  const budgetMs = Math.min(Math.max(Number(url.searchParams.get("budget") ?? String(BUDGET_CAP_S)), 1), BUDGET_CAP_S) * 1000;
   const started = Date.now();
+  const deadline = started + budgetMs;
+  hardStop = started + HARD_STOP_MS;
+  let more = false;   // work was left and this call made progress: ask for another, at the end
   runTokens = 0;
   const now = () => new Date().toISOString();
   // One row per run, kept for seven days. platform.embedder holds the LAST run, which
@@ -405,7 +492,7 @@ Deno.serve(async (req: Request) => {
   // on public.index_run_begin has the incident). A refused pass is not a failure and is not
   // recorded as one: the pass that holds the lock is doing the work.
   if (!(await rpc("index_run_begin", {}))) {
-    return Response.json({ status: "skipped", reason: "another indexing pass started less than ten minutes ago and is presumably still running" });
+    return Response.json({ status: "skipped", reason: "another indexing pass started less than three minutes ago and is presumably still running" });
   }
   try {
 
@@ -419,16 +506,19 @@ Deno.serve(async (req: Request) => {
       const errors: string[] = [];
       let ranOut = false;
       for (;;) {
-        const p = await onePass(s, batch);
+        const p = await onePass(s, batch, deadline, budgetMs);
         passes++;
         objects += p.objects; saved += p.saved; chunks += p.chunks;
         truncated += p.truncated; requests += p.requests; errors.push(...p.errors);
         cutLongest = Math.max(cutLongest, p.cutLongest);
         if (p.truncated > 0) break;   // the ratio is wrong for this content; resize, then go on
+        if (Date.now() >= deadline) { ranOut = p.left > 0 || p.objects > 0; break; }
         if (p.objects === 0) break;                 // nothing left
         if (p.saved === 0) break;                   // no progress: everything in that pass failed
-        if (Date.now() >= deadline) { ranOut = true; break; }
       }
+      // Only a call that saved something may ask for another: a queue that is not moving is
+      // the cron's to retry in five minutes, not a loop's to retry at once.
+      more = ranOut && saved > 0;
 
       // A cut is a measurement: that input held more than the budget in the characters it
       // had, so the true ratio is below length/budget. Record a ratio under that and the
@@ -462,7 +552,7 @@ Deno.serve(async (req: Request) => {
         ...(ratioNote ? { resized: ratioNote } : {}),
         ...(dimNote ? { dimension_note: dimNote } : {}),
         comment: objects === 0 ? "Nothing was waiting."
-          : ranOut ? `Budget of ${budgetMs / 1000}s spent -- run again to continue.`
+          : ranOut ? `Budget of ${budgetMs / 1000}s spent -- ${more ? "the next call has been asked for" : "the next scheduled run continues"}.`
           : errors.length && !saved ? "Nothing could be embedded; see errors."
           : "Everything that was waiting is embedded.",
       });
@@ -475,5 +565,7 @@ Deno.serve(async (req: Request) => {
 
   } finally {
     await rpc("index_run_end", {}).catch(() => {});
+    // After the release, never before it: the call this asks for must find the index free.
+    if (more) await rpc("index_run_continue", { p_batch: batch }).catch(() => {});
   }
 });

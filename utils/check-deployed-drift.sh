@@ -52,6 +52,20 @@ else
 fi
 echo
 
+echo "--- is the gateway RUNNING the configuration that is on disk?"
+KONGC="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -E -- '-kong$' | head -1 || true)"
+if [ -z "$KONGC" ]; then echo "  no running kong container found"
+else
+  running="$(docker exec "$KONGC" printenv SKILLHUB_GATEWAY_REV 2>/dev/null || true)"
+  ondisk="$(cat "$DEPLOYED/volumes/api/kong.yml" "$DEPLOYED/volumes/api/kong-entrypoint.sh" | sha256sum | cut -c1-16)"
+  if [ "$running" = "$ondisk" ]; then echo "  $KONGC was created from the files on disk ($running)"
+  else echo "  $KONGC was created from '${running:-an older tree}', the files on disk give '$ondisk'."
+       echo "  KONG IS SERVING AN OLDER CONFIGURATION. Recreate it (below), or deploy a tree whose"
+       echo "  fingerprint is stamped: sh utils/stamp-gateway-rev.sh --check"
+  fi
+fi
+echo
+
 echo "--- files the CONTAINERS read: do they match what you would deploy?"
 for f in volumes/api/kong.yml volumes/functions/skillhub/index.ts volumes/functions/embed/index.ts docker-compose.yml; do
   if [ ! -f "$DEPLOYED/$f" ]; then printf "  %-40s MISSING on the deployed side\n" "$f"
@@ -65,7 +79,7 @@ cat <<'NOTE'
 --- how each layer picks up a change
   volumes/api/kong.yml      read at CONTAINER CREATION. A restart keeps the old routes,
                             consumers and ACL in memory. Recreate:
-                              docker compose -p data_supabase --env-file .env \
+                              docker compose -p <project>_<service> --env-file .env \
                                 -f docker-compose.yml -f docker-compose.override.yml \
                                 up -d --no-deps --force-recreate kong
   volumes/functions/*       read at container start. Restart supabase-edge-functions.

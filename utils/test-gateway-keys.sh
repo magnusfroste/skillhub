@@ -32,6 +32,9 @@ class H(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = _a
 ThreadingHTTPServer(("0.0.0.0", 9000), H).serve_forever()' >/dev/null
 
+# Before anything else: would a deploy of this tree put these files in force at all?
+sh "$REPO/utils/stamp-gateway-rev.sh" --check || exit 1
+
 PLUGINS="$(sed -n 's/^ *KONG_PLUGINS: *//p' "$REPO/docker-compose.yml" | head -1)"
 # Slots 20 and 21 share a key on purpose; 13 is set but empty; 12 is not passed at all.
 docker run -d --name "$KONG" --network "$NET" \

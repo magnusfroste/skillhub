@@ -1401,6 +1401,16 @@ Realtime's websocket client sends its key in the query string by design.
 
 `utils/test-gateway-keys.sh` asks with the key in the address and expects 401.
 
+Deploying it showed a second thing. The deploy pulled the new `kong.yml`, reported success,
+and the key in the address still answered 200: Kong reads the file when its container is
+created, and `docker compose up` recreates a container only when the service's definition
+changed. The fifty slots had gone in the day before because they came with new variables;
+this change was a file and nothing else. The kong service now carries
+`SKILLHUB_GATEWAY_REV`, a hash of `kong.yml` and `kong-entrypoint.sh` written by
+`utils/stamp-gateway-rev.sh`, so a change to either file changes the service and the next
+deploy recreates Kong. The gateway test refuses to run on a stale stamp, and
+`utils/check-deployed-drift.sh` compares the running container's stamp with the files on disk.
+
 
 ## What this does not do yet
 

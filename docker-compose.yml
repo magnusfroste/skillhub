@@ -101,6 +101,11 @@ services:
       - ./volumes/api/kong.yml:/home/kong/temp.yml:ro,z
       - ./volumes/api/kong-entrypoint.sh:/home/kong/kong-entrypoint.sh:ro,z
     environment:
+      # skillhub: a hash of kong.yml and kong-entrypoint.sh, written by
+      # utils/stamp-gateway-rev.sh. Kong reads those files only when its container is
+      # created, and a deploy recreates it only when something HERE changed -- so without
+      # this line an edit to kong.yml is deployed and not in force. Kong ignores the variable.
+      SKILLHUB_GATEWAY_REV: "71faf20fab1c7bef"
       KONG_DATABASE: "off"
       KONG_DECLARATIVE_CONFIG: /usr/local/kong/kong.yml
       KONG_ROUTER_FLAVOR: expressions

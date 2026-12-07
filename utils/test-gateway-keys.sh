@@ -76,6 +76,7 @@ check "the service key"                                     "200 service_role" /
 check "a key sent as Bearer only"                           "401 -"            /skillhub "Authorization: Bearer key-eleven"
 check "slot 11 claiming to be agent_01 in a header"         "200 agent_11"     /skillhub "apikey: key-eleven" "x-consumer-username: agent_01"
 check "no key, claiming to be agent_01 in a header"         "401 -"            /skillhub "x-consumer-username: agent_01"
+check "slot 11's key in the address instead of the header"   "401 -"            "/skillhub?apikey=key-eleven"
 
 echo "2. slots that must not work"
 check "a slot whose variable was never passed (literal text)" "401 -"          /skillhub 'apikey: $MCP_KEY_12'

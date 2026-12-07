@@ -1389,6 +1389,19 @@ does; a deploy that changes only the file does not.
 
 ---
 
+## 41. The key travels in the header only
+
+Kong's key-auth reads the key from the `apikey` header and, unless told otherwise, from the
+query string as well. Found 2026-12-07 while probing the fifty slots: `/skillhub?apikey=...`
+answered 200. No client here sends it that way, but an address is what every proxy and access
+log on the way keeps, and a header is what they do not. `/skillhub`, `/embed` and `/mcp` now
+set `key_in_query: false` (and `key_in_body: false`, which was already the default, so that
+it does not depend on one). The routes inherited from upstream are left as upstream has them:
+Realtime's websocket client sends its key in the query string by design.
+
+`utils/test-gateway-keys.sh` asks with the key in the address and expects 401.
+
+
 ## What this does not do yet
 
 Named, measured where possible, and deliberately not built:

@@ -741,6 +741,11 @@ services:
       - name: key-auth
         config:
           hide_credentials: true
+          # skillhub: the key goes in the apikey header and nowhere else. Kong takes it
+          # from the query string too unless told not to, and a key in an address ends up
+          # in the access log of everything the request passes on its way here.
+          key_in_query: false
+          key_in_body: false
       - name: acl
         config:
           hide_groups_header: true
@@ -769,6 +774,11 @@ services:
       - name: key-auth
         config:
           hide_credentials: true
+          # skillhub: the key goes in the apikey header and nowhere else. Kong takes it
+          # from the query string too unless told not to, and a key in an address ends up
+          # in the access log of everything the request passes on its way here.
+          key_in_query: false
+          key_in_body: false
       - name: acl
         config:
           hide_groups_header: true
@@ -816,6 +826,11 @@ services:
       - name: key-auth
         config:
           hide_credentials: true
+          # skillhub: the key goes in the apikey header and nowhere else. Kong takes it
+          # from the query string too unless told not to, and a key in an address ends up
+          # in the access log of everything the request passes on its way here.
+          key_in_query: false
+          key_in_body: false
       - name: acl
         config:
           hide_groups_header: true

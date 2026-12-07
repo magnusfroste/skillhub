@@ -18,7 +18,11 @@
 # Run this before and after every deploy.
 set -eu
 
-DEPLOYED="${1:-/etc/easypanel/projects/data/supabase/code}"
+# Easypanel names the folder after the service, so it is "supabase" or "skillhub" depending
+# on what the service was called when it was made. Take whichever is there.
+DEFAULT=/etc/easypanel/projects/data/supabase/code
+[ -d "$DEFAULT" ] || DEFAULT=/etc/easypanel/projects/data/skillhub/code
+DEPLOYED="${1:-$DEFAULT}"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 
 [ -d "$DEPLOYED" ] || { echo "No deployed checkout at $DEPLOYED. Pass the path as an argument."; exit 1; }

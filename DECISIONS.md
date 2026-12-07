@@ -1349,6 +1349,46 @@ deployed. Until then the way out is the one used that evening -- release the loc
 
 ---
 
+## 40. Fifty slots, and two keys that are the same
+
+Ten agents was the number in the gateway because ten was the first number anybody wrote. A
+customer then ordered ten more, and the answer to "I will add ten keys to the environment" was
+that it would do nothing: the consumers are a fixed list in `kong.yml`, Kong only sees the
+variables the compose file passes it, and the two helper scripts stopped at ten.
+
+**Fifty, not twenty.** An empty slot cannot be used -- the entrypoint drops a credential
+whose variable is empty or was never passed -- so headroom costs nothing and opens nothing.
+What it buys is that the next agent is one variable and a deploy, with no change to the
+gateway and nothing to review. Not ninety-nine, which the identifier would allow: a store
+approaching fifty personal agents should be signing people in through an identity provider by
+then, and that is planned. Keys are the bridge until it is this store's turn.
+
+**No rows for the new slots.** The seed still makes `agent_01` to `agent_10` in
+`public.agents` and no more. Every active row is listed in `who_is_here`, which every agent
+reads at the start of every session, and forty rows of nobody is a cost paid on each of them.
+A higher slot gets its row when a person is put behind it; the caretaker's invite standard
+(1.2.0) says how to find the next one and insert it.
+
+**The same key in two slots switches both off.** Kong refuses its whole configuration over
+one duplicate credential and exits -- measured: `uniqueness violation`, container stopped --
+so one line pasted twice took the store down for everybody. Fifty slots are more lines to
+paste. Keeping one of the two would be worse: the key would name one agent for calls the
+other makes. So the entrypoint drops every credential that carries a repeated key, leaves
+the consumers with nothing to log in with, and names the slots in the log without printing
+the key. Everyone else is untouched.
+
+**The gateway has a receipt of its own now.** `utils/test-gateway-keys.sh` raises the real
+Kong image with this repository's files and made-up keys, and checks who gets in and as whom:
+slot 11 and slot 50 are themselves, a forged identity header is overwritten, an empty slot,
+an unpassed one and a doubled one are nobody, and an agent key opens `/skillhub` and nothing
+else. A list of fifty consumers is too long to check by reading.
+
+Deploying this needs Kong RECREATED, not restarted: it reads `kong.yml` at creation. Easypanel
+recreates it by itself when the environment of the kong service changed, which adding a key
+does; a deploy that changes only the file does not.
+
+---
+
 ## What this does not do yet
 
 Named, measured where possible, and deliberately not built:

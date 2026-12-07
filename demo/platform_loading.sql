@@ -382,7 +382,7 @@ end $do$;
 -- ---------------------------------------------------------------------------
 do $do$
 begin
-  if not exists (select 1 from public.skill_library where slug = 'inviting-an-agent' and version = '1.1.0') then
+  if not exists (select 1 from public.skill_library where slug = 'inviting-an-agent' and version = '1.2.0') then
     insert into public.skill_library (slug, name, description, skill_md, version, author_name, license, tags, visibility, status)
     values (
       'inviting-an-agent',
@@ -391,7 +391,7 @@ begin
       $md$---
     name: inviting-an-agent
     description: Follow this when a colleague's agent, on their own laptop, should join the store. You fill in the slot and the address; the person types the key.
-    version: 1.1.0
+    version: 1.2.0
     license: MIT
     ---
 
@@ -402,8 +402,9 @@ begin
 
     ## 1. Pick a free slot
 
-    Ten slots exist, agent_01 to agent_10, each bound to a key MCP_KEY_NN in the gateway.
-    A slot is free when nobody is behind it and nothing has ever used it:
+    Fifty slots exist, agent_01 to agent_50, each bound to a key MCP_KEY_NN in the gateway.
+    The store made the rows for the first ten; a higher slot has no row until somebody is
+    put behind it. A slot is free when nobody is behind it and nothing has ever used it:
 
         select a.id from public.agents a
          where a.id like 'agent_%' and a.name is null
@@ -415,6 +416,19 @@ begin
     see who is behind it:
 
         update public.agents set name = 'Anna', role = 'sales, northern region' where id = 'agent_05';
+
+    If the list is empty, every row is taken and the next slot is the one after the highest:
+
+        select 'agent_' || lpad((max(substring(id from 7)::int) + 1)::text, 2, '0')
+          from public.agents where id like 'agent_%';
+
+    That slot gets its row with an insert rather than an update:
+
+        insert into public.agents (id, name, role) values ('agent_11', 'Anna', 'sales, northern region');
+
+    A slot answers only once its key is filled in in the panel. Which slots have a key is not
+    in the database -- ask the person who administers the panel, and do not hand out a slot
+    past 50: it has no place in the gateway.
 
     ## 2. Fill in the text below and send it
 
@@ -472,15 +486,15 @@ begin
     you claim. If it says something other than `<agent_NN>`, stop and say so — the wrong
     key reached this machine.
     $md$,
-      '1.1.0', 'skillhub', 'MIT',
+      '1.2.0', 'skillhub', 'MIT',
       '{invite,onboarding,caretaker,house-standard}', 'public', 'published'
     );
   end if;
   -- 1.0.0 carried a paragraph about a server that older invites had listed; a new agent has
   -- never seen one. Superseded, never edited -- the same rule as every other house standard.
   update public.skill_library
-     set superseded_by = '1.1.0', updated_at = now()
-   where slug = 'inviting-an-agent' and version <> '1.1.0' and superseded_by is null;
+     set superseded_by = '1.2.0', updated_at = now()
+   where slug = 'inviting-an-agent' and version <> '1.2.0' and superseded_by is null;
 end $do$;
 
 -- ---------------------------------------------------------------------------

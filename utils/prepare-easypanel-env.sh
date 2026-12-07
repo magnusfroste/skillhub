@@ -64,7 +64,7 @@ sed -i \
   "$OUT"
 
 i=1
-while [ "$i" -le "$SLOTS" ] && [ "$i" -le 10 ]; do
+while [ "$i" -le "$SLOTS" ] && [ "$i" -le 50 ]; do
   slot=$(printf '%02d' "$i")
   sed -i "s|^MCP_KEY_${slot}=.*|MCP_KEY_${slot}=$(openssl rand -hex 32)|" "$OUT"
   i=$((i+1))

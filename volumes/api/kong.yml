@@ -17,6 +17,13 @@ consumers:
   # skillhub: per-person MCP keys. Consumer agent_NN is keyed by MCP_KEY_NN in the
   # Easypanel environment and is the agent's default identifier in the data (owner column); an empty or unset key is stripped by kong-entrypoint.sh, leaving a
   # consumer with no credential (unusable).
+  #
+  # Fifty slots since 2026-12-07 (ten before). A slot costs nothing while its key is empty,
+  # and raising the number is the only part of adding an agent that needs a change here and
+  # a security review; filling a slot is one variable and a deploy. To raise it again, add
+  # the consumer here, its ACL row below, and MCP_KEY_NN to the kong service in
+  # docker-compose.yml -- Kong only sees variables listed there. Two digits end at 99
+  # (public.agents.id).
   - username: agent_01
     keyauth_credentials:
       - key: $MCP_KEY_01
@@ -47,6 +54,126 @@ consumers:
   - username: agent_10
     keyauth_credentials:
       - key: $MCP_KEY_10
+  - username: agent_11
+    keyauth_credentials:
+      - key: $MCP_KEY_11
+  - username: agent_12
+    keyauth_credentials:
+      - key: $MCP_KEY_12
+  - username: agent_13
+    keyauth_credentials:
+      - key: $MCP_KEY_13
+  - username: agent_14
+    keyauth_credentials:
+      - key: $MCP_KEY_14
+  - username: agent_15
+    keyauth_credentials:
+      - key: $MCP_KEY_15
+  - username: agent_16
+    keyauth_credentials:
+      - key: $MCP_KEY_16
+  - username: agent_17
+    keyauth_credentials:
+      - key: $MCP_KEY_17
+  - username: agent_18
+    keyauth_credentials:
+      - key: $MCP_KEY_18
+  - username: agent_19
+    keyauth_credentials:
+      - key: $MCP_KEY_19
+  - username: agent_20
+    keyauth_credentials:
+      - key: $MCP_KEY_20
+  - username: agent_21
+    keyauth_credentials:
+      - key: $MCP_KEY_21
+  - username: agent_22
+    keyauth_credentials:
+      - key: $MCP_KEY_22
+  - username: agent_23
+    keyauth_credentials:
+      - key: $MCP_KEY_23
+  - username: agent_24
+    keyauth_credentials:
+      - key: $MCP_KEY_24
+  - username: agent_25
+    keyauth_credentials:
+      - key: $MCP_KEY_25
+  - username: agent_26
+    keyauth_credentials:
+      - key: $MCP_KEY_26
+  - username: agent_27
+    keyauth_credentials:
+      - key: $MCP_KEY_27
+  - username: agent_28
+    keyauth_credentials:
+      - key: $MCP_KEY_28
+  - username: agent_29
+    keyauth_credentials:
+      - key: $MCP_KEY_29
+  - username: agent_30
+    keyauth_credentials:
+      - key: $MCP_KEY_30
+  - username: agent_31
+    keyauth_credentials:
+      - key: $MCP_KEY_31
+  - username: agent_32
+    keyauth_credentials:
+      - key: $MCP_KEY_32
+  - username: agent_33
+    keyauth_credentials:
+      - key: $MCP_KEY_33
+  - username: agent_34
+    keyauth_credentials:
+      - key: $MCP_KEY_34
+  - username: agent_35
+    keyauth_credentials:
+      - key: $MCP_KEY_35
+  - username: agent_36
+    keyauth_credentials:
+      - key: $MCP_KEY_36
+  - username: agent_37
+    keyauth_credentials:
+      - key: $MCP_KEY_37
+  - username: agent_38
+    keyauth_credentials:
+      - key: $MCP_KEY_38
+  - username: agent_39
+    keyauth_credentials:
+      - key: $MCP_KEY_39
+  - username: agent_40
+    keyauth_credentials:
+      - key: $MCP_KEY_40
+  - username: agent_41
+    keyauth_credentials:
+      - key: $MCP_KEY_41
+  - username: agent_42
+    keyauth_credentials:
+      - key: $MCP_KEY_42
+  - username: agent_43
+    keyauth_credentials:
+      - key: $MCP_KEY_43
+  - username: agent_44
+    keyauth_credentials:
+      - key: $MCP_KEY_44
+  - username: agent_45
+    keyauth_credentials:
+      - key: $MCP_KEY_45
+  - username: agent_46
+    keyauth_credentials:
+      - key: $MCP_KEY_46
+  - username: agent_47
+    keyauth_credentials:
+      - key: $MCP_KEY_47
+  - username: agent_48
+    keyauth_credentials:
+      - key: $MCP_KEY_48
+  - username: agent_49
+    keyauth_credentials:
+      - key: $MCP_KEY_49
+  - username: agent_50
+    keyauth_credentials:
+      - key: $MCP_KEY_50
 
 ###
 ### Access Control List
@@ -83,6 +210,86 @@ acls:
   - consumer: agent_09
     group: mcp
   - consumer: agent_10
+    group: mcp
+  - consumer: agent_11
+    group: mcp
+  - consumer: agent_12
+    group: mcp
+  - consumer: agent_13
+    group: mcp
+  - consumer: agent_14
+    group: mcp
+  - consumer: agent_15
+    group: mcp
+  - consumer: agent_16
+    group: mcp
+  - consumer: agent_17
+    group: mcp
+  - consumer: agent_18
+    group: mcp
+  - consumer: agent_19
+    group: mcp
+  - consumer: agent_20
+    group: mcp
+  - consumer: agent_21
+    group: mcp
+  - consumer: agent_22
+    group: mcp
+  - consumer: agent_23
+    group: mcp
+  - consumer: agent_24
+    group: mcp
+  - consumer: agent_25
+    group: mcp
+  - consumer: agent_26
+    group: mcp
+  - consumer: agent_27
+    group: mcp
+  - consumer: agent_28
+    group: mcp
+  - consumer: agent_29
+    group: mcp
+  - consumer: agent_30
+    group: mcp
+  - consumer: agent_31
+    group: mcp
+  - consumer: agent_32
+    group: mcp
+  - consumer: agent_33
+    group: mcp
+  - consumer: agent_34
+    group: mcp
+  - consumer: agent_35
+    group: mcp
+  - consumer: agent_36
+    group: mcp
+  - consumer: agent_37
+    group: mcp
+  - consumer: agent_38
+    group: mcp
+  - consumer: agent_39
+    group: mcp
+  - consumer: agent_40
+    group: mcp
+  - consumer: agent_41
+    group: mcp
+  - consumer: agent_42
+    group: mcp
+  - consumer: agent_43
+    group: mcp
+  - consumer: agent_44
+    group: mcp
+  - consumer: agent_45
+    group: mcp
+  - consumer: agent_46
+    group: mcp
+  - consumer: agent_47
+    group: mcp
+  - consumer: agent_48
+    group: mcp
+  - consumer: agent_49
+    group: mcp
+  - consumer: agent_50
     group: mcp
 
 ###

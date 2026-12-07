@@ -29,7 +29,7 @@ and the `seed` service.
 
 1. Generate the environment on any machine with this checkout:
    `sh utils/prepare-easypanel-env.sh https://<domain> <dashboard-user> 10` — every secret,
-   the three public URLs, ten `MCP_KEY_NN`. It writes outside any git tree; paste it into the
+   the three public URLs, as many `MCP_KEY_NN` as you ask for (up to fifty). It writes outside any git tree; paste it into the
    service's Environment panel, then shred it. Set `EMBEDDING_URL`, `EMBEDDING_KEY` and
    `EMBEDDING_MODEL` (an OpenAI-compatible `/v1/embeddings`), or semantic search is off.
 2. Create a Compose service from this repo, compose path `docker-compose.yml`. Project

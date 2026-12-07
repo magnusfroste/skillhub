@@ -26,8 +26,8 @@ OUT="${4:-$HOME/.skillhub-invites/invite-$AGENT-$(date +%Y%m%d-%H%M%S).md}"
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 case "$AGENT" in
-  agent_0[1-9]|agent_10) ;;
-  *) echo "Agent id must be agent_01 .. agent_10, got '$AGENT'."; exit 1 ;;
+  agent_0[1-9]|agent_[1-4][0-9]|agent_50) ;;
+  *) echo "Agent id must be agent_01 .. agent_50, got '$AGENT'."; exit 1 ;;
 esac
 
 # Walk up for .git rather than asking git: as root on a checkout owned by another

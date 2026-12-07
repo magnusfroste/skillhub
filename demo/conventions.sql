@@ -112,7 +112,7 @@ comment on table public.agents is
   'Maps an agent identifier to a person. agent_NN is bound to MCP key slot NN in volumes/api/kong.yml, not here -- no key material is ever stored in the database, and this table is only the last step, agent -> human. Filled in by an admin, directly or through Studio.
    It deliberately lacks the convention columns (owner, visibility, created_by, updated_by), and that omission is the only thing keeping agents out of it: skillhub_add_rows refuses a table without them, and no other tool reaches this one. Adding them to make add_rows work here would let agent_02 write its own name and role. Do not.
    Note also that every agent can read it, so a real name here is visible to all of them. A role without a name (agent_05 = purchasing) gives the log its lookup without putting personal data in a shared store.';
-comment on column public.agents.id is 'agent_01 .. agent_10, the same number as MCP_KEY_NN.';
+comment on column public.agents.id is 'agent_01 .. agent_50, the same number as MCP_KEY_NN. Rows 01 to 10 are made by the seed; a higher slot gets its row when somebody is put behind it.';
 -- Which team an agent belongs to (2026-09-18): a department, a role, a group -- the same
 -- words another system uses, so that "team" means the same thing across them. Set by the
 -- caretaker in the agents table, like name and role. A row with visibility = 'team' is
@@ -311,7 +311,7 @@ values (0, 'the conventions themselves', $md$---
     ## Your identity
 
     You have an identifier: `agent_NN`, where NN is the number of your MCP key slot (`agent_01` ..
-    `agent_10`). It is in your configuration, and `skillhub_whoami` will tell you what the gateway
+    `agent_50`). It is in your configuration, and `skillhub_whoami` will tell you what the gateway
     reads from your key. If you do not know it, ask the user before writing anything. Use it in
     `owner`, `created_by` and `updated_by`. Never invent a different one.
 

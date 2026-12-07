@@ -149,6 +149,46 @@ services:
       MCP_KEY_08: ${MCP_KEY_08:-}
       MCP_KEY_09: ${MCP_KEY_09:-}
       MCP_KEY_10: ${MCP_KEY_10:-}
+      MCP_KEY_11: ${MCP_KEY_11:-}
+      MCP_KEY_12: ${MCP_KEY_12:-}
+      MCP_KEY_13: ${MCP_KEY_13:-}
+      MCP_KEY_14: ${MCP_KEY_14:-}
+      MCP_KEY_15: ${MCP_KEY_15:-}
+      MCP_KEY_16: ${MCP_KEY_16:-}
+      MCP_KEY_17: ${MCP_KEY_17:-}
+      MCP_KEY_18: ${MCP_KEY_18:-}
+      MCP_KEY_19: ${MCP_KEY_19:-}
+      MCP_KEY_20: ${MCP_KEY_20:-}
+      MCP_KEY_21: ${MCP_KEY_21:-}
+      MCP_KEY_22: ${MCP_KEY_22:-}
+      MCP_KEY_23: ${MCP_KEY_23:-}
+      MCP_KEY_24: ${MCP_KEY_24:-}
+      MCP_KEY_25: ${MCP_KEY_25:-}
+      MCP_KEY_26: ${MCP_KEY_26:-}
+      MCP_KEY_27: ${MCP_KEY_27:-}
+      MCP_KEY_28: ${MCP_KEY_28:-}
+      MCP_KEY_29: ${MCP_KEY_29:-}
+      MCP_KEY_30: ${MCP_KEY_30:-}
+      MCP_KEY_31: ${MCP_KEY_31:-}
+      MCP_KEY_32: ${MCP_KEY_32:-}
+      MCP_KEY_33: ${MCP_KEY_33:-}
+      MCP_KEY_34: ${MCP_KEY_34:-}
+      MCP_KEY_35: ${MCP_KEY_35:-}
+      MCP_KEY_36: ${MCP_KEY_36:-}
+      MCP_KEY_37: ${MCP_KEY_37:-}
+      MCP_KEY_38: ${MCP_KEY_38:-}
+      MCP_KEY_39: ${MCP_KEY_39:-}
+      MCP_KEY_40: ${MCP_KEY_40:-}
+      MCP_KEY_41: ${MCP_KEY_41:-}
+      MCP_KEY_42: ${MCP_KEY_42:-}
+      MCP_KEY_43: ${MCP_KEY_43:-}
+      MCP_KEY_44: ${MCP_KEY_44:-}
+      MCP_KEY_45: ${MCP_KEY_45:-}
+      MCP_KEY_46: ${MCP_KEY_46:-}
+      MCP_KEY_47: ${MCP_KEY_47:-}
+      MCP_KEY_48: ${MCP_KEY_48:-}
+      MCP_KEY_49: ${MCP_KEY_49:-}
+      MCP_KEY_50: ${MCP_KEY_50:-}
     entrypoint: ["/bin/sh", "/home/kong/kong-entrypoint.sh"]
 
   auth:

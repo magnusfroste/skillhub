@@ -49,4 +49,27 @@ sed -i '/^[[:space:]]*- key:[[:space:]]*$/d' "$KONG_DECLARATIVE_CONFIG"
 # from the container env); otherwise the literal text "$MCP_KEY_03" would be a valid key.
 sed -i '/^[[:space:]]*- key:[[:space:]]*\$[A-Za-z_][A-Za-z_0-9]*[[:space:]]*$/d' "$KONG_DECLARATIVE_CONFIG"
 
+# skillhub: two slots with the same key. Kong refuses the whole configuration over one
+# duplicate credential and does not start, which takes the store down for everybody because
+# one line was pasted twice -- and with fifty slots there are more lines to paste. Worse
+# would be to keep one of the two: the key would then say "agent_12" for calls that agent_31
+# makes. So every credential carrying a repeated key is dropped, the consumers stay (with
+# nothing to log in with), everyone else is untouched, and the log names the slots. The key
+# itself is never printed.
+awk '
+  function keyof(line) { sub(/^[[:space:]]*- key:[[:space:]]*/, "", line); return line }
+  NR == FNR {
+    if ($0 ~ /^[[:space:]]*- username:/) { u = $0; sub(/^[[:space:]]*- username:[[:space:]]*/, "", u) }
+    if ($0 ~ /^[[:space:]]*- key:[[:space:]]*[^[:space:]]/) { k = keyof($0); n[k]++; who[k] = who[k] " " u }
+    next
+  }
+  $0 ~ /^[[:space:]]*- key:[[:space:]]*[^[:space:]]/ && n[keyof($0)] > 1 { next }
+  { print }
+  END {
+    for (k in n) if (n[k] > 1)
+      printf "kong-entrypoint: THE SAME KEY is set for%s -- all of them are switched off until each has a key of its own (openssl rand -hex 32).\n", who[k] > "/dev/stderr"
+  }
+' "$KONG_DECLARATIVE_CONFIG" "$KONG_DECLARATIVE_CONFIG" > "$KONG_DECLARATIVE_CONFIG.dedup" \
+  && cat "$KONG_DECLARATIVE_CONFIG.dedup" > "$KONG_DECLARATIVE_CONFIG" && rm -f "$KONG_DECLARATIVE_CONFIG.dedup"
+
 exec /entrypoint.sh kong docker-start

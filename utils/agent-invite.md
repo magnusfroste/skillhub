@@ -4,7 +4,7 @@ Three blanks, filled in on the device in front of you:
 
 | Placeholder | Replace with |
 |---|---|
-| `<agent_NN>` | that person's identifier, agent_01 .. agent_10 |
+| `<agent_NN>` | that person's identifier, agent_01 .. agent_50 |
 | `<KEY>` | the MCP_KEY_NN carrying that same number |
 | `<STORE URL>` | the store's address, no trailing slash |
 
